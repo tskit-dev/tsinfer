@@ -342,19 +342,13 @@ class Matcher:
 
         # Each call gets its own HMM so threads don't share state
         t0 = time_.monotonic()
-        hmm = tsls.Hmm(
-            self._ts,
-            params.recombination,
-            params.mismatch,
-            likelihood_threshold=params.likelihood_threshold,
-        )
+        hmm = tsls.Hmm(self._ts)
         t_init = time_.monotonic() - t0
 
         t0 = time_.monotonic()
         h = np.asarray(reader.read_haplotype(job), dtype=np.int8)
         t_read = time_.monotonic() - t0
 
-        match_out = np.zeros(num_sites, dtype=np.int8)
         non_missing = np.where(h >= 0)[0]
         if len(non_missing) == 0:
             start, end = 0, num_sites
@@ -363,8 +357,16 @@ class Matcher:
             end = int(non_missing[-1]) + 1
 
         t1 = time_.monotonic()
-        left, right, parent = hmm.find_path(h, start, end, match_out)
-        left, right, parent = copy_node1_for_node0(left, right, parent)
+        match = hmm.viterbi(
+            h,
+            params.recombination,
+            params.mismatch,
+            start,
+            end,
+            likelihood_threshold=params.likelihood_threshold,
+        )
+        left, right, parent = copy_node1_for_node0(match.left, match.right, match.parent)
+        match_out = match.matched_haplotype
         t_match = time_.monotonic() - t1
 
         # Build PathSegments from genomic-position edges
@@ -395,7 +397,7 @@ class Matcher:
             start,
             end,
             hmm.total_memory / (1024 * 1024),
-            hmm.mean_traceback_size,
+            match.mean_traceback_size,
         )
 
         return (job, MatchResult(path=path, mutations=mutations))
