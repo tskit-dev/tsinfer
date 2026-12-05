@@ -141,22 +141,12 @@ def tsls_ts(ts, allele_mapper):
     return tsls.TreeSequence(ts, alleles=allele_mapper.forward_map())
 
 
-def find_path(
-    ts, allele_mapper, h, start=0, end=None, recombination=1e-2, mismatch=1e-20
-):
+def viterbi(ts, allele_mapper, h, start=0, end=None, recombination=1e-2, mismatch=1e-20):
     """Run tsls directly, as Matcher does, returning (left, right, parent, match)."""
-    if end is None:
-        end = ts.num_sites
-    m = ts.num_sites
-    hmm = tsls.Hmm(
-        tsls_ts(ts, allele_mapper),
-        np.full(m, recombination),
-        np.full(m, mismatch),
-    )
-    match = np.zeros(m, dtype=np.int8)
+    hmm = tsls.Hmm(tsls_ts(ts, allele_mapper))
     h = np.asarray(h, dtype=np.int8)
-    left, right, parent = hmm.find_path(h, start, end, match)
-    return left, right, parent, match
+    match = hmm.viterbi(h, recombination, mismatch, start, end)
+    return match.left, match.right, match.parent, match.matched_haplotype
 
 
 class TestTslsContract:
@@ -174,7 +164,7 @@ class TestTslsContract:
         # codes, with no translation.
         H = node_haplotypes(panel_ts, allele_mapper)
         for u in range(2, panel_ts.num_nodes):
-            _, _, parent, match = find_path(panel_ts, allele_mapper, H[u])
+            _, _, parent, match = viterbi(panel_ts, allele_mapper, H[u])
             np.testing.assert_array_equal(match, H[u])
             for v in parent:
                 np.testing.assert_array_equal(H[v], H[u])
@@ -184,7 +174,7 @@ class TestTslsContract:
         # it's a mismatch against every node, not an error, as for the focal
         # sites of an ancestor.
         h = np.array([0, 0, 0, 1], dtype=np.int8)
-        _, _, _, match = find_path(panel_ts, allele_mapper, h)
+        _, _, _, match = viterbi(panel_ts, allele_mapper, h)
         assert match[3] != 1
         assert np.array_equal(match[:3], h[:3])
 
@@ -196,9 +186,7 @@ class TestTslsContract:
         h = H[4].copy()
         h[3] = H[5][3]
         for start, end in [(0, 4), (1, 4), (0, 3), (1, 3)]:
-            left, right, parent, match = find_path(
-                panel_ts, allele_mapper, h, start, end
-            )
+            left, right, parent, match = viterbi(panel_ts, allele_mapper, h, start, end)
             assert np.all(np.diff(left) < 0)
             np.testing.assert_array_equal(left[:-1], right[1:])
             expected_left = 0 if start == 0 else POSITIONS[start]
@@ -216,7 +204,7 @@ class TestTslsContract:
         H = node_haplotypes(panel_ts, allele_mapper)
         h = H[5].copy()
         h[1] = -1
-        _, _, parent, match = find_path(panel_ts, allele_mapper, h)
+        _, _, parent, match = viterbi(panel_ts, allele_mapper, h)
         assert list(parent) == [5]
         np.testing.assert_array_equal(match, H[5])
 
@@ -225,21 +213,18 @@ class TestTslsContract:
         # Viterbi value as node 1 at every site, so copying node 1 where
         # tsls copies node 0 gives a path with the same likelihood.
         for ts in [root_ts, panel_ts]:
-            m = ts.num_sites
-            hmm = tsls.Hmm(
-                tsls_ts(ts, allele_mapper), np.full(m, 1e-2), np.full(m, 1e-3)
-            )
+            hmm = tsls.Hmm(tsls_ts(ts, allele_mapper))
             h = np.array([1, 2, 0, 3], dtype=np.int8)
-            _, _, matrix = hmm.viterbi_matrix(h)
+            matrix = hmm.viterbi_matrix(h, 1e-2, 1e-3).matrix
             V = matrix.decode([0, 1])
             np.testing.assert_array_equal(V[:, 0], V[:, 1])
-        _, _, parent, _ = find_path(root_ts, allele_mapper, [0, 0, 0, 0])
+        _, _, parent, _ = viterbi(root_ts, allele_mapper, [0, 0, 0, 0])
         assert set(parent) <= {0, 1}
 
     def test_root_ts_can_only_copy_roots(self, root_ts, allele_mapper):
         # The first group is matched against the root-only tree sequence,
         # where nodes 0 and 1 are the only states.
-        _, _, parent, match = find_path(root_ts, allele_mapper, [1, 2, 0, 3])
+        _, _, parent, match = viterbi(root_ts, allele_mapper, [1, 2, 0, 3])
         assert len(parent) == 1
         assert parent[0] in (0, 1)
         assert list(match) == [0, 0, 0, 0]
@@ -247,12 +232,12 @@ class TestTslsContract:
     def test_recombination_preferred_by_default(self, panel_ts, allele_mapper):
         # With tsinfer's default parameters (recombination 1e-2, mismatch
         # 1e-20), a haplotype is copied with switches rather than mismatches.
-        _, _, parent, match = find_path(panel_ts, allele_mapper, [1, 1, 1, 3])
+        _, _, parent, match = viterbi(panel_ts, allele_mapper, [1, 1, 1, 3])
         assert list(parent) == [5, 4]
         assert list(match) == [1, 1, 1, 3]
 
     def test_mismatch_preferred_with_low_recombination(self, panel_ts, allele_mapper):
-        _, _, parent, match = find_path(
+        _, _, parent, match = viterbi(
             panel_ts, allele_mapper, [1, 1, 1, 3], recombination=1e-30, mismatch=1e-3
         )
         assert list(parent) == [4]
@@ -262,7 +247,7 @@ class TestTslsContract:
         # With tsinfer's default mismatch of 1e-20, a haplotype that
         # mismatches every node at every site still has a path.
         h = np.array([1, 1, 1, 1], dtype=np.int8)
-        _, _, _, match = find_path(panel_ts, allele_mapper, h)
+        _, _, _, match = viterbi(panel_ts, allele_mapper, h)
         assert match[3] != 1
 
     def test_per_site_rates(self, panel_ts, allele_mapper):
@@ -271,15 +256,14 @@ class TestTslsContract:
         m = panel_ts.num_sites
         recombination = matching.recombination_probabilities(1e-2, POSITIONS)
         assert recombination[0] == 0
-        hmm = tsls.Hmm(
-            tsls_ts(panel_ts, allele_mapper),
+        hmm = tsls.Hmm(tsls_ts(panel_ts, allele_mapper))
+        match = hmm.viterbi(
+            np.array([1, 1, 1, 3], dtype=np.int8),
             recombination,
             np.full(m, 1e-20),
             likelihood_threshold=None,
         )
-        match = np.zeros(m, dtype=np.int8)
-        _, _, parent = hmm.find_path(np.array([1, 1, 1, 3], dtype=np.int8), 0, m, match)
-        assert list(parent) == [5, 4]
+        assert list(match.parent) == [5, 4]
 
     def test_shared_tree_sequence_threads(self, panel_ts, allele_mapper):
         # Matcher builds one tsls.TreeSequence per group and shares it between
@@ -291,10 +275,9 @@ class TestTslsContract:
         H = rng.integers(0, num_alleles, size=(50, m)).astype(np.int8)
 
         def run(h):
-            hmm = tsls.Hmm(tts, np.full(m, 1e-2), np.full(m, 1e-3))
-            match = np.zeros(m, dtype=np.int8)
-            path = hmm.find_path(h, 0, m, match)
-            return [array.tolist() for array in path] + [match.tolist()]
+            match = tsls.Hmm(tts).viterbi(h, np.full(m, 1e-2), np.full(m, 1e-3))
+            arrays = [match.left, match.right, match.parent, match.matched_haplotype]
+            return [array.tolist() for array in arrays]
 
         serial = [run(h) for h in H]
         with cf.ThreadPoolExecutor(max_workers=4) as executor:
@@ -306,12 +289,10 @@ class TestTslsContract:
     def test_hmm_statistics(self, panel_ts, allele_mapper):
         # Matcher logs these for each haplotype.
         m = panel_ts.num_sites
-        hmm = tsls.Hmm(
-            tsls_ts(panel_ts, allele_mapper), np.full(m, 1e-2), np.full(m, 1e-20)
-        )
-        hmm.find_path(np.zeros(m, dtype=np.int8), 0, m, np.zeros(m, dtype=np.int8))
+        hmm = tsls.Hmm(tsls_ts(panel_ts, allele_mapper))
+        match = hmm.viterbi(np.zeros(m, dtype=np.int8), 1e-2, 1e-20)
         assert hmm.total_memory > 0
-        assert hmm.mean_traceback_size >= 0
+        assert match.mean_traceback_size >= 0
 
     def test_unknown_state_is_value_error(self, panel_ts, allele_mapper):
         tables = panel_ts.dump_tables()
@@ -325,7 +306,7 @@ class TestTslsContract:
     def test_bad_haplotype_code_is_value_error(self, panel_ts, allele_mapper):
         # Site 0 has two alleles
         with pytest.raises(ValueError, match="Haplotype allele"):
-            find_path(panel_ts, allele_mapper, [2, 0, 0, 0])
+            viterbi(panel_ts, allele_mapper, [2, 0, 0, 0])
 
 
 class TestCopyNode1ForNode0:

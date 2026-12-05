@@ -3037,8 +3037,8 @@ wheels = [
 
 [[package]]
 name = "tsls"
-version = "0.1.dev117"
-source = { git = "https://github.com/tskit-dev/tsls#a32ce0681f9bf5c46f9caf784ea0427241515ac0" }
+version = "0.1.dev125"
+source = { git = "https://github.com/tskit-dev/tsls#b85ef9ca51ba50821cb1c74d2a95176a2216eb93" }
 dependencies = [
     { name = "numpy" },
     { name = "tskit" },
