@@ -22,7 +22,6 @@ Matching engine: Matcher, grouping algorithm, and tree sequence extension.
 
 from __future__ import annotations
 
-import concurrent.futures as cf
 import dataclasses
 import logging
 import pathlib
@@ -299,8 +298,8 @@ class Matcher:
     Li & Stephens HMM in tsls.
 
     A fresh Matcher is instantiated for each group's tree sequence; no state
-    is maintained between groups. The tsls tree sequence is built once and
-    shared by the matching threads.
+    is maintained between groups. The tsls index of the tree sequence is
+    built once and shared by the matching threads.
     """
 
     def __init__(
@@ -326,24 +325,23 @@ class Matcher:
         check_ultimate_root(ts)
         # Sites in ts correspond one-to-one with the allele mapper's sites,
         # so allele codes are the same in tsinfer and tsls.
-        self._ts = tsls.TreeSequence(ts, alleles=allele_mapper.forward_map())
+        self._index = tsls.Index(ts, alleles=allele_mapper.forward_map())
         logger.info(
             "Matcher ready in %.3fs, RSS=%.1f MiB",
             time_.monotonic() - t0,
             _rss_mib(),
         )
 
-    def _match_one(self, job, reader) -> tuple:
-        """Match a single haplotype: read, run HMM, convert to result."""
+    def _match_one(self, hmm, job, reader) -> tuple:
+        """
+        Match a single haplotype: read, run HMM, convert to result. The
+        tsls.MatchingManager gives each call an Hmm that no other thread is
+        using.
+        """
         num_sites = self._num_sites
         pos = self._positions.astype(np.float64)
 
         params = self._hmm_parameters[job.source]
-
-        # Each call gets its own HMM so threads don't share state
-        t0 = time_.monotonic()
-        hmm = tsls.Hmm(self._ts)
-        t_init = time_.monotonic() - t0
 
         t0 = time_.monotonic()
         h = np.asarray(reader.read_haplotype(job), dtype=np.int8)
@@ -385,11 +383,10 @@ class Matcher:
         ]
 
         logger.debug(
-            "Matched job %s: init=%.4fs read=%.4fs match=%.4fs "
+            "Matched job %s: read=%.4fs match=%.4fs "
             "edges=%d mutations=%d sites=%d..%d "
             "hmm_mem=%.1fMiB mean_tb=%.1f",
             getattr(job, "haplotype_index", "?"),
-            t_init,
             t_read,
             t_match,
             len(path),
@@ -415,6 +412,10 @@ class Matcher:
         When *num_threads* > 1 the completion order may differ from the
         input *jobs* order.
 
+        The matches are run by a ``tsls.MatchingManager``, which keeps one
+        ``tsls.Hmm`` for each thread, so that the working memory of the
+        HMM is allocated once for the group and not for each haplotype.
+
         Parameters
         ----------
         jobs : iterable
@@ -422,16 +423,18 @@ class Matcher:
         reader : object
             Anything with a ``read_haplotype(job) -> np.ndarray`` method.
         num_threads : int
-            Maximum worker threads (default 1 — sequential).
+            Worker threads (default 1 — sequential). With 0 or fewer, the
+            matches are run in the calling thread.
         """
         jobs = sorted(jobs, key=lambda j: j.haplotype_index if j is not None else -1)
-        with cf.ThreadPoolExecutor(max_workers=max(1, num_threads)) as executor:
-            futures = {
-                executor.submit(self._match_one, job, reader): job for job in jobs
-            }
-            for future in cf.as_completed(futures):
-                yield future.result()
-                del futures[future]
+
+        def match_one(hmm, job):
+            return self._match_one(hmm, job, reader)
+
+        with tsls.MatchingManager(
+            self._index, num_threads=max(0, num_threads)
+        ) as manager:
+            yield from manager.run(match_one, jobs)
 
 
 def extend_ts(

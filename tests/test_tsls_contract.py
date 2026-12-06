@@ -137,13 +137,13 @@ def node_haplotypes(ts, allele_mapper):
     return H
 
 
-def tsls_ts(ts, allele_mapper):
-    return tsls.TreeSequence(ts, alleles=allele_mapper.forward_map())
+def tsls_index(ts, allele_mapper):
+    return tsls.Index(ts, alleles=allele_mapper.forward_map())
 
 
 def viterbi(ts, allele_mapper, h, start=0, end=None, recombination=1e-2, mismatch=1e-20):
     """Run tsls directly, as Matcher does, returning (left, right, parent, match)."""
-    hmm = tsls.Hmm(tsls_ts(ts, allele_mapper))
+    hmm = tsls.Hmm(tsls_index(ts, allele_mapper))
     h = np.asarray(h, dtype=np.int8)
     match = hmm.viterbi(h, recombination, mismatch, start, end)
     return match.left, match.right, match.parent, match.matched_haplotype
@@ -156,8 +156,10 @@ class TestTslsContract:
         # which sets the mismatch odds.
         forward_map = allele_mapper.forward_map()
         assert np.any(forward_map == "")
-        tts = tsls_ts(panel_ts, allele_mapper)
-        np.testing.assert_array_equal(tts.num_alleles, allele_mapper.num_alleles_array())
+        index = tsls_index(panel_ts, allele_mapper)
+        np.testing.assert_array_equal(
+            index.num_alleles, allele_mapper.num_alleles_array()
+        )
 
     def test_codes_pass_through(self, panel_ts, allele_mapper):
         # Copying a node exactly gives its haplotype in the allele mapper's
@@ -213,7 +215,7 @@ class TestTslsContract:
         # Viterbi value as node 1 at every site, so copying node 1 where
         # tsls copies node 0 gives a path with the same likelihood.
         for ts in [root_ts, panel_ts]:
-            hmm = tsls.Hmm(tsls_ts(ts, allele_mapper))
+            hmm = tsls.Hmm(tsls_index(ts, allele_mapper))
             h = np.array([1, 2, 0, 3], dtype=np.int8)
             matrix = hmm.viterbi_matrix(h, 1e-2, 1e-3).matrix
             V = matrix.decode([0, 1])
@@ -256,7 +258,7 @@ class TestTslsContract:
         m = panel_ts.num_sites
         recombination = matching.recombination_probabilities(1e-2, POSITIONS)
         assert recombination[0] == 0
-        hmm = tsls.Hmm(tsls_ts(panel_ts, allele_mapper))
+        hmm = tsls.Hmm(tsls_index(panel_ts, allele_mapper))
         match = hmm.viterbi(
             np.array([1, 1, 1, 3], dtype=np.int8),
             recombination,
@@ -265,17 +267,17 @@ class TestTslsContract:
         )
         assert list(match.parent) == [5, 4]
 
-    def test_shared_tree_sequence_threads(self, panel_ts, allele_mapper):
-        # Matcher builds one tsls.TreeSequence per group and shares it between
+    def test_shared_index_threads(self, panel_ts, allele_mapper):
+        # Matcher builds one tsls.Index per group and shares it between
         # threads, each with its own Hmm.
-        tts = tsls_ts(panel_ts, allele_mapper)
+        index = tsls_index(panel_ts, allele_mapper)
         m = panel_ts.num_sites
         rng = np.random.default_rng(42)
         num_alleles = allele_mapper.num_alleles_array().astype(int)
         H = rng.integers(0, num_alleles, size=(50, m)).astype(np.int8)
 
         def run(h):
-            match = tsls.Hmm(tts).viterbi(h, np.full(m, 1e-2), np.full(m, 1e-3))
+            match = tsls.Hmm(index).viterbi(h, np.full(m, 1e-2), np.full(m, 1e-3))
             arrays = [match.left, match.right, match.parent, match.matched_haplotype]
             return [array.tolist() for array in arrays]
 
@@ -289,7 +291,7 @@ class TestTslsContract:
     def test_hmm_statistics(self, panel_ts, allele_mapper):
         # Matcher logs these for each haplotype.
         m = panel_ts.num_sites
-        hmm = tsls.Hmm(tsls_ts(panel_ts, allele_mapper))
+        hmm = tsls.Hmm(tsls_index(panel_ts, allele_mapper))
         match = hmm.viterbi(np.zeros(m, dtype=np.int8), 1e-2, 1e-20)
         assert hmm.total_memory > 0
         assert match.mean_traceback_size >= 0
@@ -301,7 +303,7 @@ class TestTslsContract:
         tables.build_index()
         tables.compute_mutation_parents()
         with pytest.raises(ValueError, match="not in its site's list of alleles"):
-            tsls_ts(tables.tree_sequence(), allele_mapper)
+            tsls_index(tables.tree_sequence(), allele_mapper)
 
     def test_bad_haplotype_code_is_value_error(self, panel_ts, allele_mapper):
         # Site 0 has two alleles
@@ -463,14 +465,20 @@ class TestMatcher:
         assert result.path[0].parent != 0
         assert result.mutations == []
 
-    def test_threads(self, panel_ts, allele_mapper):
+    @pytest.mark.parametrize("num_threads", [-1, 0, 1, 4])
+    def test_threads(self, panel_ts, allele_mapper, num_threads):
+        # Matcher runs the matches in a tsls.MatchingManager, which keeps an
+        # Hmm for each thread. The results are those of a new Matcher, and
+        # so a new Hmm, for each haplotype.
         rng = np.random.default_rng(42)
         num_alleles = np.array([len(alleles) for alleles in ALLELE_TABLE])
         haplotypes = rng.integers(0, num_alleles, size=(50, len(POSITIONS)))
-        single = _match(panel_ts, allele_mapper, haplotypes)
-        threaded = _match(panel_ts, allele_mapper, haplotypes, num_threads=4)
-        assert single == threaded
-        for _, result in single:
+        results = self.results(
+            panel_ts, allele_mapper, haplotypes, num_threads=num_threads
+        )
+        assert len(results) == len(haplotypes)
+        for h, result in zip(haplotypes, results):
+            assert [result] == self.results(panel_ts, allele_mapper, [h])
             parents = [segment.parent for segment in result.path]
             assert 0 not in parents
 

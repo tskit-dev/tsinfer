@@ -872,7 +872,7 @@ class TestMatcher:
             assert isinstance(m.derived_state, int)
 
     def test_debug_log_timings(self, caplog):
-        """Each match logs the time to create the HMM, read and match."""
+        """Each match logs the time to read and match."""
         hap = np.array([0, 1, 0], dtype=np.int8)
         ts = self._make_ts_with_one_ancestor(hap)
         matcher = matching.Matcher(
@@ -883,7 +883,7 @@ class TestMatcher:
         )
         with caplog.at_level(logging.DEBUG, logger="tsinfer.matching"):
             list(matcher.match(_jobs(1), _ArrayReader([hap])))
-        assert re.search(r"Matched job 0: init=\S+s read=\S+s match=\S+s", caplog.text)
+        assert re.search(r"Matched job 0: read=\S+s match=\S+s", caplog.text)
 
     def test_match_with_custom_recombination_and_mismatch(self):
         """Custom per-source recombination/mismatch overrides are used."""
