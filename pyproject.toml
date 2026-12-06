@@ -186,3 +186,7 @@ test-command = [
   "python -c \"import _tsinfer\"",
   "tsinfer --help",
 ]
+
+# No 32 bit wheels: tsls doesn't build them.
+[tool.cibuildwheel.windows]
+archs = ["AMD64"]
