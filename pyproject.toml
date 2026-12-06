@@ -177,15 +177,14 @@ known-third-party = [
 build = ["cp311-*", "cp312-*", "cp313-*"]
 build-frontend = "build"
 build-verbosity = 1
-
-[tool.cibuildwheel.linux]
-archs = ["x86_64"]
-skip = ["*musllinux*"]
-
 test-command = [
   "python -c \"import _tsinfer\"",
   "tsinfer --help",
 ]
+
+[tool.cibuildwheel.linux]
+archs = ["x86_64"]
+skip = ["*musllinux*"]
 
 # No 32 bit wheels: tsls doesn't build them.
 [tool.cibuildwheel.windows]
