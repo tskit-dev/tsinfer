@@ -672,16 +672,12 @@ class TestHmmParameters:
         params = matching.hmm_parameters(config.MatchSourceConfig(), self.positions)
         np.testing.assert_array_equal(params.recombination, np.full(6, 1e-2))
         np.testing.assert_array_equal(params.mismatch, np.full(6, 1e-20))
-        assert params.likelihood_threshold is None
 
     def test_scalar_overrides(self):
-        source_config = config.MatchSourceConfig(
-            recombination=0.25, mismatch=0.1, likelihood_threshold=1e-6
-        )
+        source_config = config.MatchSourceConfig(recombination=0.25, mismatch=0.1)
         params = matching.hmm_parameters(source_config, self.positions)
         np.testing.assert_array_equal(params.recombination, np.full(6, 0.25))
         np.testing.assert_array_equal(params.mismatch, np.full(6, 0.1))
-        assert params.likelihood_threshold == 1e-6
 
     def test_constant_rate(self):
         rate = 1e-5
@@ -941,11 +937,6 @@ class TestMatcher:
         r = self._match_recombinant(source_config)
         assert len(r.path) == 1
         assert [m.position for m in r.mutations] == [30.0]
-
-    def test_likelihood_threshold(self):
-        source_config = config.MatchSourceConfig(likelihood_threshold=1e-5)
-        r = self._match_recombinant(source_config)
-        assert len(r.path) == 2
 
 
 # ---------------------------------------------------------------------------

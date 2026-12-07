@@ -10,8 +10,8 @@ In development
   equally likely paths.
 
 - Each `[match.sources.<name>]` section accepts a `recombination_rate`
-  (a constant rate per bp, or a HapMap genetic map file), `mismatch` and
-  `likelihood_threshold`, setting the parameters of the matching HMM.
+  (a constant rate per bp, or a HapMap genetic map file) and `mismatch`,
+  setting the parameters of the matching HMM.
   Unlike tsinfer 0.5.1 there is no `mismatch_ratio`: the mismatch
   probability is set directly.
 
