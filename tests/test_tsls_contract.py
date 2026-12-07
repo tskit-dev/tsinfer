@@ -263,7 +263,6 @@ class TestTslsContract:
             np.array([1, 1, 1, 3], dtype=np.int8),
             recombination,
             np.full(m, 1e-20),
-            likelihood_threshold=None,
         )
         assert list(match.parent) == [5, 4]
 

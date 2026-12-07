@@ -113,7 +113,6 @@ sequence needs an entry here.
 | `recombination_rate` | float or string | — | Recombination rate per bp per generation, or the path to a HapMap genetic map (see below). Cannot be combined with `recombination`. |
 | `recombination` | float | `0.01` | Probability of recombination between each pair of adjacent inference sites |
 | `mismatch` | float | `1e-20` | Probability of a mismatch (an extra mutation) at each inference site |
-| `likelihood_threshold` | float | smallest positive double | Lower bound on the normalised HMM likelihoods. Larger values (e.g. `1e-13`) let more likelihoods be merged, making matching faster at some cost in accuracy |
 
 These are the parameters of the Li & Stephens copying HMM used to match each
 haplotype from the source. The defaults (a high recombination probability and a

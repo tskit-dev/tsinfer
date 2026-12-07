@@ -1365,23 +1365,24 @@ class TestMatchHmmParameters:
         assert src.recombination is None
         assert src.recombination_rate is None
         assert src.mismatch is None
-        assert src.likelihood_threshold is None
 
     def test_parse_values(self, tmp_path):
         cfg = self._load(
             tmp_path,
             "recombination_rate = 1e-8\nmismatch = 1e-10\n",
-            'recombination_rate = "maps/chr20.txt"\nmismatch = 1e-4\n'
-            "likelihood_threshold = 1e-12\n",
+            'recombination_rate = "maps/chr20.txt"\nmismatch = 1e-4\n',
         )
         anc = cfg.match.sources["ancestors"]
         assert anc.recombination_rate == 1e-8
         assert anc.mismatch == 1e-10
-        assert anc.likelihood_threshold is None
         cohort = cfg.match.sources["cohort"]
         assert cohort.recombination_rate == "maps/chr20.txt"
         assert cohort.mismatch == 1e-4
-        assert cohort.likelihood_threshold == 1e-12
+
+    def test_likelihood_threshold_is_not_a_key(self, tmp_path):
+        # tsls no longer takes a likelihood threshold
+        with pytest.raises(ValueError, match="Unrecognised.*likelihood_threshold"):
+            self._load(tmp_path, "likelihood_threshold = 1e-12\n")
 
     def test_integer_rate_becomes_float(self, tmp_path):
         cfg = self._load(tmp_path, "recombination_rate = 0\n")
@@ -1406,15 +1407,12 @@ class TestMatchHmmParameters:
             "ancestors": config.MatchSourceConfig(
                 node_flags=0, recombination_rate="map.txt", mismatch=1e-6
             ),
-            "cohort": config.MatchSourceConfig(
-                recombination=0.01, likelihood_threshold=1e-9
-            ),
+            "cohort": config.MatchSourceConfig(recombination=0.01),
         }
         text = _minimal_config(match=_minimal_match_cfg(sources=sources)).format()
         assert "recombination_rate = map.txt" in text
         assert "mismatch = 1e-06" in text
         assert "recombination = 0.01" in text
-        assert "likelihood_threshold = 1e-09" in text
 
     def test_format_omits_unset(self):
         text = _minimal_config().format()

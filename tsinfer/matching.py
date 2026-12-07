@@ -76,7 +76,6 @@ class HmmParameters:
 
     recombination: np.ndarray  # (num_sites,) float64 probabilities
     mismatch: np.ndarray  # (num_sites,) float64 probabilities
-    likelihood_threshold: float | None = None
 
 
 def read_genetic_map(path: str | pathlib.Path, positions: np.ndarray) -> np.ndarray:
@@ -150,7 +149,6 @@ def hmm_parameters(
     return HmmParameters(
         recombination=recombination,
         mismatch=np.full(num_sites, mismatch),
-        likelihood_threshold=source_config.likelihood_threshold,
     )
 
 
@@ -355,14 +353,7 @@ class Matcher:
             end = int(non_missing[-1]) + 1
 
         t1 = time_.monotonic()
-        match = hmm.viterbi(
-            h,
-            params.recombination,
-            params.mismatch,
-            start,
-            end,
-            likelihood_threshold=params.likelihood_threshold,
-        )
+        match = hmm.viterbi(h, params.recombination, params.mismatch, start, end)
         left, right, parent = copy_node1_for_node0(match.left, match.right, match.parent)
         match_out = match.matched_haplotype
         t_match = time_.monotonic() - t1

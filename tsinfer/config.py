@@ -178,7 +178,6 @@ class MatchSourceConfig:
     recombination: float | None = None
     recombination_rate: float | str | pathlib.Path | None = None
     mismatch: float | None = None
-    likelihood_threshold: float | None = None
 
     def __post_init__(self):
         if self.recombination is not None and self.recombination_rate is not None:
@@ -324,12 +323,7 @@ class Config:
             lines.append(f"  [match.sources.{src_name}]")
             lines.append(f"    node_flags = {src_cfg.node_flags}")
             lines.append(f"    create_individuals = {src_cfg.create_individuals}")
-            for key in [
-                "recombination",
-                "recombination_rate",
-                "mismatch",
-                "likelihood_threshold",
-            ]:
+            for key in ["recombination", "recombination_rate", "mismatch"]:
                 value = getattr(src_cfg, key)
                 if value is not None:
                     lines.append(f"    {key} = {value}")
@@ -490,7 +484,6 @@ _KNOWN_MATCH_SOURCE_KEYS = {
     "recombination",
     "recombination_rate",
     "mismatch",
-    "likelihood_threshold",
 }
 
 _KNOWN_INDIVIDUAL_METADATA_KEYS = {"fields", "population"}
@@ -634,9 +627,6 @@ def _parse_match(raw: dict) -> MatchConfig:
                         src_val.get("recombination_rate")
                     ),
                     mismatch=_optional_float(src_val.get("mismatch")),
-                    likelihood_threshold=_optional_float(
-                        src_val.get("likelihood_threshold")
-                    ),
                 )
             else:
                 sources[src_name] = MatchSourceConfig()
