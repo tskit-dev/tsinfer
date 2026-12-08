@@ -773,11 +773,11 @@ def post_process(
     erase_flanks = kwargs.get("erase_flanks", pp.erase_flanks)
     split_ultimate = kwargs.get("split_ultimate", pp.split_ultimate)
 
-    if erase_flanks:
-        ts = _erase_flanks(ts)
-
     if split_ultimate:
         ts = _split_ultimate(ts)
+
+    if erase_flanks:
+        ts = _erase_flanks(ts)
 
     ts = ts.simplify()
     return ts
@@ -814,9 +814,50 @@ def _erase_flanks(ts: tskit.TreeSequence) -> tskit.TreeSequence:
 
 
 def _split_ultimate(ts: tskit.TreeSequence) -> tskit.TreeSequence:
-    """Split ultimate ancestor nodes. No-op for now."""
-    # TODO: implement ultimate ancestor splitting
-    return ts
+    """Split the virtual root in raw match output where its children change."""
+    if ts.num_edges < 2:
+        return ts
+
+    # The edge from the ultimate root (0) to the virtual root (1) starts at
+    # the first inference site.
+    top_edge = ts.edge(-1)
+    if (top_edge.parent, top_edge.child) != (0, 1):
+        return ts
+
+    virtual_root = ts.node(top_edge.child)
+    root_breaks = set()
+    j = ts.num_edges - 2
+    while j >= 0 and ts.edges_parent[j] == virtual_root.id:
+        root_breaks.update((ts.edges_left[j], ts.edges_right[j]))
+        j -= 1
+    root_breaks = sorted(root_breaks)
+    if len(root_breaks) <= 2:
+        return ts
+
+    logger.info("Splitting virtual root into %d nodes", len(root_breaks) - 1)
+    tables = ts.dump_tables()
+    tables.edges.truncate(j + 1)
+    first_new_root = tables.nodes.num_rows
+
+    trees = ts.trees()
+    tree = next(trees)
+    for left, right in zip(root_breaks, root_breaks[1:]):
+        while tree.interval.right != right:
+            tree = next(trees)
+        new_root = tables.nodes.append(virtual_root)
+        for child in tree.children(virtual_root.id):
+            tables.edges.add_row(left, right, new_root, child)
+
+    # Move mutations on the ultimate and virtual roots to the split roots.
+    mutation_nodes = tables.mutations.node
+    root_mutations = mutation_nodes <= virtual_root.id
+    positions = ts.sites_position[ts.mutations_site[root_mutations]]
+    interval_index = np.searchsorted(root_breaks, positions, side="right") - 1
+    mutation_nodes[root_mutations] = first_new_root + interval_index
+    tables.mutations.node = mutation_nodes
+
+    tables.sort()
+    return tables.tree_sequence()
 
 
 def augment_sites(

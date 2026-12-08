@@ -403,6 +403,132 @@ class TestContigNames:
 
 
 class TestPostProcess:
+    @pytest.fixture(scope="class")
+    @classmethod
+    def medium_matched_ts(cls):
+        sim_ts = _simulate(
+            num_samples=10,
+            sequence_length=1_000,
+            recombination_rate=1e-6,
+            mutation_rate=2e-6,
+            random_seed=3,
+        )
+        return _infer_and_match(sim_ts)
+
+    @pytest.mark.parametrize("erase_flanks", [False, True])
+    def test_standalone_post_process(self, medium_matched_ts, erase_flanks):
+        top_edge = medium_matched_ts.edge(-1)
+        assert (top_edge.parent, top_edge.child) == (0, 1)
+        virtual_root = medium_matched_ts.node(top_edge.child)
+        cfg = _make_config(None, None)
+        cfg.post_process = config.PostProcessConfig(erase_flanks=erase_flanks)
+
+        # Post-processing removes the ultimate root.
+        unsplit = pipeline.post_process(medium_matched_ts, cfg, split_ultimate=False)
+        oldest_parent = unsplit.node(unsplit.edge(-1).parent)
+        assert unsplit.nodes_time.max() == oldest_parent.time == virtual_root.time
+        assert np.count_nonzero(unsplit.nodes_time == oldest_parent.time) == 1
+
+        split = pipeline.post_process(medium_matched_ts, cfg, split_ultimate=True)
+        np.testing.assert_array_equal(split.genotype_matrix(), unsplit.genotype_matrix())
+        assert split.nodes_time.max() == virtual_root.time
+        split_roots = np.flatnonzero(split.nodes_time == virtual_root.time)
+        assert len(split_roots) > 1
+
+        left, right = 0, split.sequence_length
+        if erase_flanks:
+            ((left, right),) = medium_matched_ts.metadata["sequence_intervals"]
+            assert split.first().interval.right == left
+            assert split.last().interval.left == right
+            assert split.first().num_edges == split.last().num_edges == 0
+        roots = set()
+        for tree in split.trees():
+            if tree.interval.right > left and tree.interval.left < right:
+                assert tree.has_single_root
+                roots.add(tree.root)
+        assert roots.issuperset(split_roots)
+
+    @pytest.mark.parametrize("node", [0, 1], ids=["ultimate_root", "virtual_root"])
+    def test_split_preserves_root_mutation(self, medium_matched_ts, node):
+        ts = medium_matched_ts
+        middle = ts.num_sites // 2
+        position = (ts.sites_position[middle - 1] + ts.sites_position[middle]) / 2
+        assert ts.at(position).root == 0
+        tables = ts.dump_tables()
+        site = tables.sites.add_row(position=position, ancestral_state="0")
+        tables.mutations.add_row(site=site, node=node, derived_state="1")
+        tables.sort()
+        ts = tables.tree_sequence()
+        cfg = _make_config(None, None)
+        cfg.post_process = config.PostProcessConfig()
+
+        unsplit = pipeline.post_process(ts, cfg, split_ultimate=False)
+        split = pipeline.post_process(ts, cfg, split_ultimate=True)
+
+        np.testing.assert_array_equal(split.sites_position, unsplit.sites_position)
+        np.testing.assert_array_equal(split.genotype_matrix(), unsplit.genotype_matrix())
+        assert split.site(position=position).mutations[0].node == split.at(position).root
+
+    def test_post_process_non_tsinfer(self):
+        # An already-simplified tree sequence without tsinfer's root pair is unchanged.
+        ts = _simulate().simplify()
+        cfg = _make_config(None, None)
+        cfg.post_process = config.PostProcessConfig(erase_flanks=False)
+
+        result = pipeline.post_process(ts, cfg)
+        result.tables.assert_equals(ts.tables, ignore_provenance=True)
+
+    def test_split_edges_one_tree(self):
+        sim_ts = _simulate(
+            num_samples=10,
+            sequence_length=1_000,
+            recombination_rate=0,
+            mutation_rate=1e-6,
+            random_seed=1,
+        )
+        ts = _infer_and_match(sim_ts)
+        # There is one marginal tree over the edge from ultimate root to virtual root.
+        assert ts.last().interval.left == ts.edge(-1).left
+        result = pipeline._split_ultimate(ts)
+        result.tables.assert_equals(ts.tables)
+
+    def test_split_ultimate(self, medium_matched_ts):
+        ts = medium_matched_ts
+        top_edge = ts.edge(-1)
+        assert (top_edge.parent, top_edge.child) == (0, 1)
+        virtual_root = ts.node(top_edge.child)
+
+        split_once = pipeline._split_ultimate(ts)
+        previous_children = None
+        previous_root = None
+        seen_roots = set()
+        for interval, before, after in ts.coiterate(split_once):
+            if interval.left >= top_edge.left:
+                assert before.has_single_root
+                assert before.root == top_edge.parent
+            assert after.has_single_root
+            children = set(before.children(virtual_root.id))
+            root = after.root
+            assert set(after.children(root)) == children
+            assert after.time(root) == virtual_root.time
+            if children == previous_children:
+                assert root == previous_root
+            else:
+                assert root not in seen_roots
+                seen_roots.add(root)
+            previous_children = children
+            previous_root = root
+        assert len(seen_roots) > 1
+
+        split_twice = pipeline._split_ultimate(split_once)
+        split_twice.tables.assert_equals(split_once.tables)
+
+    def test_split_edgeless_ts(self, medium_matched_ts):
+        ts = medium_matched_ts
+        edgeless = ts.delete_intervals([[0, ts.sequence_length]], simplify=False)
+        result = pipeline._split_ultimate(edgeless)
+        result.tables.assert_equals(edgeless.tables)
+
     def test_simplify_reduces_nodes(self):
         sim_ts = _simulate(num_samples=6, random_seed=10)
         matched_ts = _infer_and_match(sim_ts)
