@@ -36,6 +36,9 @@ In development
 - `tsinfer post-process` requires an `--output` path, rather than overwriting
   the `[match]` output it reads.
 
+- The `split_ultimate` post-processing option now splits the oldest ancestor
+  into separate root nodes wherever its children change, as in 0.5.1.
+
 ## [0.5.1] - 2026-03-05
 
 - Require tskit >= 1.0

@@ -151,7 +151,7 @@ Optional cleanup applied after matching.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `split_ultimate` | bool | `true` | Split virtual root into per-tree roots |
+| `split_ultimate` | bool | `true` | Split the virtual root wherever its children change |
 | `erase_flanks` | bool | `true` | Erase ancestry outside informative sites |
 
 
