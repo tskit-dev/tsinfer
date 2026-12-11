@@ -1471,7 +1471,6 @@ class TestScheduledCache:
         assert ("big", 0) in cache._chunks
         cache.shutdown()
         assert cache.total_bytes == 30
-        cache.shutdown()
 
     def test_readahead_skips_unregistered_source(self):
         cache = vcz.ScheduledCache(
@@ -1488,6 +1487,75 @@ class TestScheduledCache:
         cache.shutdown()
 
     # --- Group 4: concurrent get() ---
+
+    @pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
+    def test_concurrent_chunk_loading(self, monkeypatch, fail):
+        key = ("s", 0)
+        data = _arr(10)
+        error = OSError("deliberate read failure")
+        cache = vcz.ScheduledCache(100, {key: 2}, [key])
+        waiting = threading.Semaphore(0)
+        timed_out = threading.Semaphore(0)
+        release_load = threading.Event()
+        calls = []
+        outcomes = []
+        wait = cache._condition.wait
+
+        def wait_for_chunk(timeout):
+            # Treat the signal that loading has started as a reader timeout.
+            waiting.release()
+            assert wait(timeout=5)
+            timed_out.release()
+            return False
+
+        def loader(idx):
+            calls.append(idx)
+            with cache._condition:
+                cache._condition.notify_all()
+            assert release_load.wait(timeout=5)
+            if fail:
+                raise error
+            return data
+
+        def read_chunk():
+            try:
+                outcomes.append(cache.get(key))
+            except OSError as exc:
+                outcomes.append(exc)
+
+        monkeypatch.setattr(cache._condition, "wait", wait_for_chunk)
+        cache.register_loader("s", loader, chunk_bytes=data.nbytes)
+        readers = [threading.Thread(target=read_chunk, daemon=True) for _ in range(2)]
+        try:
+            try:
+                for reader in readers:
+                    reader.start()
+                for _ in readers:
+                    assert waiting.acquire(timeout=5)
+                cache.start()
+                for _ in readers:
+                    assert timed_out.acquire(timeout=5)
+            finally:
+                # Each reader handles its timeout under the lock before publication.
+                with cache._condition:
+                    release_load.set()
+                for reader in readers:
+                    reader.join(timeout=5)
+
+            assert all(not reader.is_alive() for reader in readers)
+            assert len(outcomes) == len(readers)
+            expected = error if fail else data
+            assert all(outcome is expected for outcome in outcomes)
+            if fail:
+                with pytest.raises(OSError, match="deliberate read failure"):
+                    cache.get(key)
+            assert calls == [0]
+            assert cache._pending_bytes == 0
+            assert cache.total_bytes == (0 if fail else data.nbytes)
+            if not fail:
+                assert key not in cache._loads
+        finally:
+            cache.shutdown()
 
     def test_concurrent_get_waiters(self):
         """Multiple threads waiting for the same chunk all get it."""
@@ -1546,32 +1614,59 @@ class TestScheduledCache:
 
     # --- Group 7: deadlock prevention ---
 
-    def test_memory_pressure_deadlock(self):
-        """get() falls back to synchronous load when workers are stalled.
-
-        Reproduces the deadlock: cache is full, workers wait for memory,
-        but memory can only be freed after get() returns.
-        """
+    @pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
+    def test_memory_pressure_deadlock(self, fail):
+        """A caller frees cache space and read-ahead skips the caller's chunk."""
+        large = ("large", 0)
+        requested = ("small", 0)
+        later = ("small", 1)
         cache = vcz.ScheduledCache(
-            max_bytes=10,
-            refcounts={("s", 0): 1, ("s", 1): 1},
-            chunk_order=[("s", 0), ("s", 1)],
+            max_bytes=100,
+            refcounts={large: 1, requested: 1, later: 1},
+            chunk_order=[large, requested, later],
         )
-        cache.register_loader("s", lambda idx: _arr(10), chunk_bytes=10)
-        cache.start()
+        data = _arr(10)
+        error = OSError("deliberate read failure")
+        release_load = threading.Event()
+        later_started = threading.Event()
+        calls = []
+        results = []
 
-        # Wait for chunk 0 to be loaded (fills the cache completely)
-        data0 = cache.get(("s", 0))
-        assert data0 is not None
+        def loader(idx):
+            calls.append(idx)
+            if idx == requested[1]:
+                assert release_load.wait(timeout=10)
+                if fail:
+                    raise error
+                return data
+            later_started.set()
+            return _arr(10)
 
-        # Worker can't load chunk 1 (10 + 10 > 10). Worker is stalled.
-        # get() for chunk 1 would deadlock without the fallback.
-        data1 = cache.get(("s", 1))
-        assert data1 is not None
+        def read_chunk():
+            try:
+                results.append(cache.get(requested))
+            except OSError as exc:
+                results.append(exc)
 
-        cache.record_read(("s", 0))
-        cache.record_read(("s", 1))
-        cache.shutdown()
+        cache.register_loader("large", lambda idx: _arr(100), chunk_bytes=100)
+        cache.register_loader("small", loader, chunk_bytes=data.nbytes)
+        reader = threading.Thread(target=read_chunk, daemon=True)
+        try:
+            cache.start()
+            cache.get(large)  # Fill the cache before requesting the next chunk.
+            reader.start()
+            assert later_started.wait(timeout=5)
+        finally:
+            release_load.set()
+            if reader.ident is not None:
+                reader.join(timeout=5)
+            cache.shutdown()
+
+        assert not reader.is_alive()
+        assert len(results) == 1
+        assert results[0] is (error if fail else data)
+        assert sorted(calls) == [0, 1]
+        assert cache._pending_bytes == 0
 
 
 class TestRegisterLoaderChunkBytes:

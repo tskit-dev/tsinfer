@@ -36,7 +36,7 @@ import pandas as pd
 import pytest
 import tskit
 
-from tsinfer import ancestors, config, pipeline
+from tsinfer import ancestors, config, pipeline, vcz
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -172,6 +172,26 @@ class TestMatch:
         out_ts = _infer_and_match(sim_ts)
         assert out_ts.num_nodes > 0
         assert out_ts.num_individuals > 0
+
+    def test_read_workers_shutdown_after_load_failure(self, monkeypatch):
+        sample_store = helpers.ts_to_sample_vcz(_simulate(num_samples=4, random_seed=1))
+        cfg = _make_config(sample_store, _infer_ancestors(sample_store))
+        caches = set()
+
+        def fail_load(reader, chunk_idx):
+            caches.add(reader._cache)
+            raise OSError("deliberate read failure")
+
+        monkeypatch.setattr(vcz.VCZHaplotypeReader, "_do_load_chunk", fail_load)
+        try:
+            with pytest.raises(OSError, match="deliberate read failure"):
+                pipeline.match(cfg, num_threads=0, read_workers=1)
+            (cache,) = caches
+            assert cache._shutdown
+            assert all(not worker.is_alive() for worker in cache._workers)
+        finally:
+            for cache in caches:
+                cache.shutdown()
 
     def test_hand_constructed_simple(self):
         """Match with a hand-constructed 2-site, 2-sample VCZ."""
