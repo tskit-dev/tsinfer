@@ -39,6 +39,9 @@ In development
 - The `split_ultimate` post-processing option now splits the oldest ancestor
   into separate root nodes wherever its children change, as in 0.5.1.
 
+- Concurrent matching threads now share genotype chunk loads, preventing unnecessary
+  memory spikes from duplicate reads of the same chunk.
+
 ## [0.5.1] - 2026-03-05
 
 - Require tskit >= 1.0

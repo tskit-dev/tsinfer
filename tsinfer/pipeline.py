@@ -23,6 +23,7 @@ High-level pipeline: match, post_process, run.
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import json
 import logging
@@ -640,115 +641,118 @@ def match(
         num_threads=num_threads,
         reference_alleles=sites.reference_alleles,
     )
-    allele_mapper = reader.allele_mapper
+    with contextlib.ExitStack() as stack:
+        stack.callback(reader.shutdown)
+        allele_mapper = reader.allele_mapper
 
-    # 5. Build the starting TS: resume from a workdir checkpoint, start
-    # from the reference TS, or build a root TS.
-    individuals = individual_metadata_rows if individual_metadata_rows else None
-    populations = population_metadata_rows if population_metadata_rows else None
-    if workdir_starting_ts is not None:
-        ts = workdir_starting_ts
-    elif reference_ts is not None:
-        ts = matching.prepare_reference_ts(
-            reference_ts, individuals=individuals, populations=populations
-        )
-    else:
-        anc_store = vcz_mod.open_store(cfg.ancestors[0].path)
-        seq_intervals = np.asarray(anc_store["sequence_intervals"][:], dtype=np.int32)
-        anc_times = np.asarray(anc_store["sample_time"][:], dtype=np.float64)
-        max_anc_time = float(np.max(anc_times)) if len(anc_times) > 0 else 0.0
-        ts = matching.make_root_ts(
-            seq_len,
-            positions,
-            seq_intervals,
-            max_time=max_anc_time,
-            individuals=individuals,
-            populations=populations,
-            allele_mapper=allele_mapper,
-        )
-
-    logger.info(
-        "Match: %d haplotypes, %d sites, seq_len=%.0f",
-        len(jobs),
-        len(positions),
-        seq_len,
-    )
-
-    # 6. Match loop — process groups in order
-    match_fh = open(match_file, "w") if match_file is not None else None
-    num_groups = len(sorted_groups)
-    total_haps = len(jobs)
-    completed_haps = 0
-    config_str = cfg.format()
-
-    prev_written_group = None
-    for group_idx in sorted_groups:
-        group_jobs = groups_dict[group_idx]
-        num_in_group = len(group_jobs)
-
-        # Skip groups already completed
-        if group_idx <= last_completed_group:
-            completed_haps += num_in_group
-            logger.info("Group %d: skipped (already completed)", group_idx)
-            continue
-
-        # Stop before reaching group_stop (range semantics)
-        if group_stop is not None and group_idx >= group_stop:
-            logger.info(
-                "Stopping at group %d (group_stop=%d)",
-                group_idx,
-                group_stop,
+        # 5. Build the starting TS: resume from a workdir checkpoint, start
+        # from the reference TS, or build a root TS.
+        individuals = individual_metadata_rows if individual_metadata_rows else None
+        populations = population_metadata_rows if population_metadata_rows else None
+        if workdir_starting_ts is not None:
+            ts = workdir_starting_ts
+        elif reference_ts is not None:
+            ts = matching.prepare_reference_ts(
+                reference_ts, individuals=individuals, populations=populations
             )
-            break
+        else:
+            anc_store = vcz_mod.open_store(cfg.ancestors[0].path)
+            seq_intervals = np.asarray(
+                anc_store["sequence_intervals"][:], dtype=np.int32
+            )
+            anc_times = np.asarray(anc_store["sample_time"][:], dtype=np.float64)
+            max_anc_time = float(np.max(anc_times)) if len(anc_times) > 0 else 0.0
+            ts = matching.make_root_ts(
+                seq_len,
+                positions,
+                seq_intervals,
+                max_time=max_anc_time,
+                individuals=individuals,
+                populations=populations,
+                allele_mapper=allele_mapper,
+            )
 
-        reader.log_cache_state()
         logger.info(
-            "Group index %d (%d): %d haplotypes", group_idx, num_groups, num_in_group
+            "Match: %d haplotypes, %d sites, seq_len=%.0f",
+            len(jobs),
+            len(positions),
+            seq_len,
         )
 
-        ts = _process_group(
-            ts,
-            group_idx=group_idx,
-            group_jobs=group_jobs,
-            positions=positions,
-            path_compression=path_compression,
-            allele_mapper=allele_mapper,
-            reader=reader,
-            num_threads=num_threads,
-            match_fh=match_fh,
-            config_str=config_str,
-            progress=progress,
-            hmm_parameters=hmm_parameters,
-        )
-        completed_haps += num_in_group
-        rss = psutil.Process().memory_info().rss / (1024 * 1024)
-        logger.info(
-            "Group %d done (total=%d): %d/%d haplotypes completed (%.1f%%),"
-            " RSS=%.1f MiB",
-            group_idx,
-            num_groups,
-            completed_haps,
-            total_haps,
-            100.0 * completed_haps / total_haps if total_haps > 0 else 0,
-            rss,
-        )
+        # 6. Match loop — process groups in order
+        match_fh = None
+        if match_file is not None:
+            match_fh = stack.enter_context(open(match_file, "w"))
+        num_groups = len(sorted_groups)
+        total_haps = len(jobs)
+        completed_haps = 0
+        config_str = cfg.format()
 
-        # Write checkpoint to workdir if configured
-        if workdir is not None:
-            wd = pathlib.Path(workdir)
-            ts_path = wd / f"group_{group_idx}.trees"
-            ts.dump(str(ts_path))
-            logger.info("Wrote checkpoint to %s", ts_path)
-            # Clean up previous group file unless keep_intermediates
-            if not cfg.match.keep_intermediates and prev_written_group is not None:
-                prev_path = wd / f"group_{prev_written_group}.trees"
-                if prev_path.exists():
-                    prev_path.unlink()
-            prev_written_group = group_idx
+        prev_written_group = None
+        for group_idx in sorted_groups:
+            group_jobs = groups_dict[group_idx]
+            num_in_group = len(group_jobs)
 
-    if match_fh is not None:
-        match_fh.close()
-    reader.shutdown()
+            # Skip groups already completed
+            if group_idx <= last_completed_group:
+                completed_haps += num_in_group
+                logger.info("Group %d: skipped (already completed)", group_idx)
+                continue
+
+            # Stop before reaching group_stop (range semantics)
+            if group_stop is not None and group_idx >= group_stop:
+                logger.info(
+                    "Stopping at group %d (group_stop=%d)",
+                    group_idx,
+                    group_stop,
+                )
+                break
+
+            reader.log_cache_state()
+            logger.info(
+                "Group index %d (%d): %d haplotypes", group_idx, num_groups, num_in_group
+            )
+
+            ts = _process_group(
+                ts,
+                group_idx=group_idx,
+                group_jobs=group_jobs,
+                positions=positions,
+                path_compression=path_compression,
+                allele_mapper=allele_mapper,
+                reader=reader,
+                num_threads=num_threads,
+                match_fh=match_fh,
+                config_str=config_str,
+                progress=progress,
+                hmm_parameters=hmm_parameters,
+            )
+            completed_haps += num_in_group
+            rss = psutil.Process().memory_info().rss / (1024 * 1024)
+            logger.info(
+                "Group %d done (total=%d): %d/%d haplotypes completed (%.1f%%),"
+                " RSS=%.1f MiB",
+                group_idx,
+                num_groups,
+                completed_haps,
+                total_haps,
+                100.0 * completed_haps / total_haps if total_haps > 0 else 0,
+                rss,
+            )
+
+            # Write checkpoint to workdir if configured
+            if workdir is not None:
+                wd = pathlib.Path(workdir)
+                ts_path = wd / f"group_{group_idx}.trees"
+                ts.dump(str(ts_path))
+                logger.info("Wrote checkpoint to %s", ts_path)
+                # Clean up previous group file unless keep_intermediates
+                if not cfg.match.keep_intermediates and prev_written_group is not None:
+                    prev_path = wd / f"group_{prev_written_group}.trees"
+                    if prev_path.exists():
+                        prev_path.unlink()
+                prev_written_group = group_idx
+
     logger.info(
         "Match complete: %d nodes, %d individuals",
         ts.num_nodes,
