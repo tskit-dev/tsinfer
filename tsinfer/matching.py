@@ -32,7 +32,7 @@ import psutil
 import tskit
 import tsls
 
-from . import config, edge_bounds, vcz
+from . import config, vcz
 
 logger = logging.getLogger(__name__)
 
@@ -45,17 +45,6 @@ class PathSegment:
     left: float  # absolute genomic position
     right: float  # absolute genomic position
     parent: int  # node id in the reference tree sequence
-
-    # Inclusive site positions for the called breakpoint. A path supplied
-    # without uncertainty has a fixed left endpoint.
-    left_min: float | None = None
-    left_max: float | None = None
-
-    def __post_init__(self):
-        if self.left_min is None:
-            self.left_min = self.left
-        if self.left_max is None:
-            self.left_max = self.left
 
 
 @dataclasses.dataclass
@@ -218,16 +207,12 @@ def make_root_ts(
     # Node 1: virtual root
     tables.nodes.add_row(time=virtual_root_time, flags=0, metadata={})
 
-    tables.edges.metadata_schema = edge_bounds.SCHEMA
     if len(positions) > 0:
         tables.edges.add_row(
             left=float(positions[0]),
             right=float(sequence_length),
             parent=0,
             child=1,
-            metadata=edge_bounds.metadata(
-                positions[0], positions[0], sequence_length, sequence_length
-            ),
         )
 
     tables.sort()
@@ -266,7 +251,6 @@ def prepare_reference_ts(
     new rows by ids offset by the existing number of rows.
     """
     tables = reference_ts.dump_tables()
-    edge_bounds.initialise(tables.edges)
     _add_individuals_and_populations(tables, individuals, populations)
     return tables.tree_sequence()
 
@@ -353,7 +337,7 @@ class Matcher:
         using.
         """
         num_sites = self._num_sites
-        pos = self._positions
+        pos = self._positions.astype(np.float64)
 
         params = self._hmm_parameters[job.source]
 
@@ -376,13 +360,8 @@ class Matcher:
 
         # Build PathSegments from genomic-position edges
         path = []
-        # A merged run keeps the bounds attached to its surviving left endpoint.
-        bounds = {
-            x: (float(lo), float(hi))
-            for x, lo, hi in zip(match.left, match.left_min, match.left_max)
-        }
         for li, ri, pi in zip(left, right, parent):
-            path.append(PathSegment(float(li), float(ri), int(pi), *bounds[li]))
+            path.append(PathSegment(left=float(li), right=float(ri), parent=int(pi)))
 
         # Detect mutations and convert to absolute positions
         in_range = np.zeros(num_sites, dtype=bool)
@@ -476,7 +455,6 @@ def extend_ts(
     paired_results = sorted(paired_results, key=lambda p: p[0].haplotype_index)
 
     tables = ts.dump_tables()
-    edge_bounds.initialise(tables.edges)
     pos_arr = tables.sites.position.astype(np.float64)
 
     # Add nodes, edges, and collect mutation data for each (job, result) pair
@@ -497,17 +475,9 @@ def extend_ts(
         )
         new_node_ids.append(node_id)
 
-        left_bounds = {s.left: (s.left_min, s.left_max) for s in result.path}
         for seg in result.path:
-            right_min, right_max = left_bounds.get(seg.right, (seg.right, seg.right))
             tables.edges.add_row(
-                left=seg.left,
-                right=seg.right,
-                parent=seg.parent,
-                child=node_id,
-                metadata=edge_bounds.metadata(
-                    seg.left_min, seg.left_max, right_min, right_max
-                ),
+                left=seg.left, right=seg.right, parent=seg.parent, child=node_id
             )
 
         for mut in result.mutations:

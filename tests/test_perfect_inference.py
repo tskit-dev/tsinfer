@@ -323,10 +323,7 @@ def assert_edges_equal(original_ts, inferred_ts):
     ]
     assert len(inf_samples) == original_ts.num_samples
 
-    tables = inferred_ts.dump_tables()
-    tables.edges.drop_metadata()
-    tables.simplify(samples=inf_samples)
-    inferred_simple = tables.tree_sequence()
+    inferred_simple = inferred_ts.simplify(samples=inf_samples)
     original_simple = original_ts.simplify()
 
     orig_edges = set()
