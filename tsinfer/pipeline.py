@@ -40,7 +40,6 @@ from . import (
     ancestors,
     arg_builder,
     config,
-    edge_bounds,
     grouping,
     matching,
     provenance,
@@ -551,9 +550,8 @@ def _process_group(
         allele_mapper=allele_mapper,
         positions=positions,
         provenance_record=json.dumps(prov_dict),
+        path_compression=path_compression,
     )
-    if path_compression:
-        builder.compress_paths()
 
 
 def match(
@@ -570,9 +568,8 @@ def match(
     """
     Run the unified match loop over all sources listed in cfg.match.
 
-    Uses the ``make_root_ts → Matcher → extend_ts`` cycle: each group of
-    haplotypes is matched against the current tree sequence, then the tree
-    sequence is extended with the results.
+    Each group matches against a snapshot of the current panel. One ArgBuilder
+    owns the tables across groups and incorporates each group’s results in place.
 
     If *reference_ts* is given (or ``cfg.match.reference_ts`` is set), the
     loop starts from that tree sequence instead of a root tree sequence,
@@ -658,6 +655,7 @@ def match(
         populations = population_metadata_rows if population_metadata_rows else None
         if workdir_starting_tables is not None:
             tables = workdir_starting_tables
+            matching.check_ultimate_root(tables)
         elif reference_ts is not None:
             tables = matching.prepare_reference_tables(
                 reference_ts, individuals=individuals, populations=populations
@@ -797,7 +795,7 @@ def post_process(
     if erase_flanks:
         ts = _erase_flanks(ts)
 
-    if ts.tables.edges.metadata_schema == edge_bounds.SCHEMA:
+    if ts.tables.edges.metadata_schema == arg_builder.EDGE_METADATA_SCHEMA:
         tables = ts.dump_tables()
         tables.edges.drop_metadata()
         tables.simplify()
@@ -813,7 +811,7 @@ def _erase_flanks(ts: tskit.TreeSequence) -> tskit.TreeSequence:
         return ts
 
     tables = ts.dump_tables()
-    with_bounds = tables.edges.metadata_schema == edge_bounds.SCHEMA
+    with_bounds = tables.edges.metadata_schema == arg_builder.EDGE_METADATA_SCHEMA
     tables.edges.clear()
 
     for edge in ts.edges():
@@ -828,7 +826,9 @@ def _erase_flanks(ts: tskit.TreeSequence) -> tskit.TreeSequence:
                     right=clip_right,
                     parent=edge.parent,
                     child=edge.child,
-                    metadata=edge_bounds.clipped(edge, clip_left, clip_right)
+                    metadata=arg_builder.clipped_edge_metadata(
+                        edge, clip_left, clip_right
+                    )
                     if with_bounds
                     else edge.metadata,
                 )
@@ -873,8 +873,8 @@ def _split_ultimate(ts: tskit.TreeSequence) -> tskit.TreeSequence:
         for child in tree.children(virtual_root.id):
             edge = ts.edge(tree.edge(child))
             md = (
-                edge_bounds.clipped(edge, left, right)
-                if tables.edges.metadata_schema == edge_bounds.SCHEMA
+                arg_builder.clipped_edge_metadata(edge, left, right)
+                if tables.edges.metadata_schema == arg_builder.EDGE_METADATA_SCHEMA
                 else edge.metadata
             )
             tables.edges.add_row(left, right, new_root, child, metadata=md)

@@ -188,7 +188,7 @@ def build_perfect_ancestors(ts):
     A = A[ts.num_samples :][::-1]
     ancestors, start, end, focal_sites = get_ancestor_descriptors(A)
 
-    # Skip ancestors[0] — the all-zeros root — make_root_ts() creates one.
+    # Skip ancestors[0] — the all-zeros root — make_root_tables() creates one.
     # get_ancestor_descriptors prepends a synthetic root that doesn't
     # correspond to any original node, so ancestor indices 1..N map to the
     # rows of A that were kept.  We track which original rows those are
