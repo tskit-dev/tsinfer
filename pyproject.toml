@@ -54,7 +54,7 @@ dependencies = [
     "humanize",
     "daiquiri",
     "tskit>=1.0.0",
-    "tsls==0.1.0a1",
+    "tsls==0.1.0a2",
     "zarr>=3",
     "bio2zarr",
     "click",

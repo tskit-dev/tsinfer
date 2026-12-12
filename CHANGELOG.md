@@ -4,6 +4,9 @@
 
 In development
 
+- Matching uses tsls 0.1.0a2 and records its breakpoint intervals in the
+  edge metadata of match outputs and checkpoints.
+
 - Matching uses the Li & Stephens HMM from the
   [tsls](https://github.com/tskit-dev/tsls) package, which replaces
   tsinfer's built-in engine. Paths are the same apart from ties between

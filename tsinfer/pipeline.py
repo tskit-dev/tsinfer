@@ -36,7 +36,7 @@ import psutil
 import tqdm
 import tskit
 
-from . import ancestors, arg_ops, config, grouping, matching, provenance
+from . import ancestors, arg_ops, config, edge_bounds, grouping, matching, provenance
 from . import vcz as vcz_mod
 
 logger = logging.getLogger(__name__)
@@ -783,8 +783,12 @@ def post_process(
     if erase_flanks:
         ts = _erase_flanks(ts)
 
-    ts = ts.simplify()
-    return ts
+    if ts.tables.edges.metadata_schema == edge_bounds.SCHEMA:
+        tables = ts.dump_tables()
+        tables.edges.drop_metadata()
+        tables.simplify()
+        return tables.tree_sequence()
+    return ts.simplify()
 
 
 def _erase_flanks(ts: tskit.TreeSequence) -> tskit.TreeSequence:
@@ -795,10 +799,10 @@ def _erase_flanks(ts: tskit.TreeSequence) -> tskit.TreeSequence:
         return ts
 
     tables = ts.dump_tables()
-    edges = tables.edges.copy()
+    with_bounds = tables.edges.metadata_schema == edge_bounds.SCHEMA
     tables.edges.clear()
 
-    for edge in edges:
+    for edge in ts.edges():
         left = edge.left
         right = edge.right
         for iv_start, iv_end in intervals:
@@ -810,6 +814,9 @@ def _erase_flanks(ts: tskit.TreeSequence) -> tskit.TreeSequence:
                     right=clip_right,
                     parent=edge.parent,
                     child=edge.child,
+                    metadata=edge_bounds.clipped(edge, clip_left, clip_right)
+                    if with_bounds
+                    else edge.metadata,
                 )
 
     tables.sort()
@@ -850,7 +857,13 @@ def _split_ultimate(ts: tskit.TreeSequence) -> tskit.TreeSequence:
             tree = next(trees)
         new_root = tables.nodes.append(virtual_root)
         for child in tree.children(virtual_root.id):
-            tables.edges.add_row(left, right, new_root, child)
+            edge = ts.edge(tree.edge(child))
+            md = (
+                edge_bounds.clipped(edge, left, right)
+                if tables.edges.metadata_schema == edge_bounds.SCHEMA
+                else edge.metadata
+            )
+            tables.edges.add_row(left, right, new_root, child, metadata=md)
 
     # Move mutations on the ultimate and virtual roots to the split roots.
     mutation_nodes = tables.mutations.node
