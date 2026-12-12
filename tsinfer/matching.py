@@ -32,7 +32,7 @@ import psutil
 import tskit
 import tsls
 
-from . import config, vcz
+from . import arg_builder, config, edge_bounds, vcz
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,17 @@ class PathSegment:
     left: float  # absolute genomic position
     right: float  # absolute genomic position
     parent: int  # node id in the reference tree sequence
+
+    # Inclusive site positions for the called breakpoint. A path supplied
+    # without uncertainty has a fixed left endpoint.
+    left_min: float | None = None
+    left_max: float | None = None
+
+    def __post_init__(self):
+        if self.left_min is None:
+            self.left_min = self.left
+        if self.left_max is None:
+            self.left_max = self.left
 
 
 @dataclasses.dataclass
@@ -166,6 +177,26 @@ def make_root_ts(
     individuals: list[dict] | None = None,
     populations: list[dict] | None = None,
 ) -> tskit.TreeSequence:
+    return make_root_tables(
+        sequence_length,
+        positions,
+        sequence_intervals,
+        allele_mapper,
+        max_time,
+        individuals,
+        populations,
+    ).tree_sequence()
+
+
+def make_root_tables(
+    sequence_length: float,
+    positions: np.ndarray,  # (num_sites,) int32
+    sequence_intervals: np.ndarray,  # (n_intervals, 2) int32
+    allele_mapper: vcz.AlleleMapper,
+    max_time: float = 0.0,
+    individuals: list[dict] | None = None,
+    populations: list[dict] | None = None,
+) -> tskit.TableCollection:
     """
     Build the root tree sequence that starts the match loop.
 
@@ -207,17 +238,21 @@ def make_root_ts(
     # Node 1: virtual root
     tables.nodes.add_row(time=virtual_root_time, flags=0, metadata={})
 
+    tables.edges.metadata_schema = edge_bounds.SCHEMA
     if len(positions) > 0:
         tables.edges.add_row(
             left=float(positions[0]),
             right=float(sequence_length),
             parent=0,
             child=1,
+            metadata=edge_bounds.metadata(
+                positions[0], positions[0], sequence_length, sequence_length
+            ),
         )
 
     tables.sort()
     tables.build_index()
-    return tables.tree_sequence()
+    return tables
 
 
 def _add_individuals_and_populations(
@@ -250,9 +285,16 @@ def prepare_reference_ts(
     appended, ready to start the match loop. Match jobs must refer to the
     new rows by ids offset by the existing number of rows.
     """
+    return prepare_reference_tables(
+        reference_ts, individuals, populations
+    ).tree_sequence()
+
+
+def prepare_reference_tables(reference_ts, individuals=None, populations=None):
     tables = reference_ts.dump_tables()
+    edge_bounds.initialise(tables.edges)
     _add_individuals_and_populations(tables, individuals, populations)
-    return tables.tree_sequence()
+    return tables
 
 
 def copy_node1_for_node0(left, right, parent):
@@ -337,7 +379,7 @@ class Matcher:
         using.
         """
         num_sites = self._num_sites
-        pos = self._positions.astype(np.float64)
+        pos = self._positions
 
         params = self._hmm_parameters[job.source]
 
@@ -360,8 +402,13 @@ class Matcher:
 
         # Build PathSegments from genomic-position edges
         path = []
+        # A merged run keeps the bounds attached to its surviving left endpoint.
+        bounds = {
+            x: (float(lo), float(hi))
+            for x, lo, hi in zip(match.left, match.left_min, match.left_max)
+        }
         for li, ri, pi in zip(left, right, parent):
-            path.append(PathSegment(left=float(li), right=float(ri), parent=int(pi)))
+            path.append(PathSegment(float(li), float(ri), int(pi), *bounds[li]))
 
         # Detect mutations and convert to absolute positions
         in_range = np.zeros(num_sites, dtype=bool)
@@ -449,87 +496,6 @@ def extend_ts(
     Returns the updated tree sequence, which becomes the reference panel for
     the next group.
     """
-    t_start = time_.monotonic()
-
-    # Sort by haplotype_index so nodes within each individual are ordered
-    paired_results = sorted(paired_results, key=lambda p: p[0].haplotype_index)
-
-    tables = ts.dump_tables()
-    pos_arr = tables.sites.position.astype(np.float64)
-
-    # Add nodes, edges, and collect mutation data for each (job, result) pair
-    new_node_ids = []
-    mut_data = []  # list of (site_id, code, node_id)
-    for job, result in paired_results:
-        node_meta = {
-            "source": job.source,
-            "sample_id": job.sample_id,
-            "ploidy_index": job.ploidy_index,
-        }
-        node_id = tables.nodes.add_row(
-            time=job.time,
-            flags=job.node_flags,
-            metadata=node_meta,
-            individual=job.individual_id if job.individual_id is not None else -1,
-            population=job.population_id if job.population_id is not None else -1,
-        )
-        new_node_ids.append(node_id)
-
-        for seg in result.path:
-            tables.edges.add_row(
-                left=seg.left, right=seg.right, parent=seg.parent, child=node_id
-            )
-
-        for mut in result.mutations:
-            site_id = int(np.searchsorted(pos_arr, mut.position))
-            mut_data.append((site_id, mut.derived_state, node_id))
-
-    # Bulk decode mutations and add to tables
-    if mut_data:
-        site_ids = np.array([m[0] for m in mut_data], dtype=np.int32)
-        codes = np.array([m[1] for m in mut_data], dtype=np.int8)
-        allele_strings = allele_mapper.decode_mutations(site_ids, codes)
-        for (site_id, _, node_id), allele_str in zip(mut_data, allele_strings):
-            tables.mutations.add_row(
-                site=site_id,
-                node=node_id,
-                derived_state=allele_str,
-                parent=-1,
-            )
-
-    t0 = time_.monotonic()
-    tables.sort()
-    t_sort = time_.monotonic() - t0
-
-    t0 = time_.monotonic()
-    tables.build_index()
-    t_index = time_.monotonic() - t0
-
-    t0 = time_.monotonic()
-    tables.compute_mutation_parents()
-    t_mut_parents = time_.monotonic() - t0
-
-    if provenance_record is not None:
-        tables.provenances.add_row(record=provenance_record)
-
-    t0 = time_.monotonic()
-    result_ts = tables.tree_sequence()
-    t_ts = time_.monotonic() - t0
-
-    logger.info(
-        "extend_ts: added %d nodes (%d total), %d edges, %d mutations, "
-        "%d individuals | sort=%.3fs index=%.3fs mut_parents=%.3fs "
-        "tree_sequence=%.3fs total=%.3fs",
-        len(new_node_ids),
-        result_ts.num_nodes,
-        result_ts.num_edges,
-        result_ts.num_mutations,
-        result_ts.num_individuals,
-        t_sort,
-        t_index,
-        t_mut_parents,
-        t_ts,
-        time_.monotonic() - t_start,
-    )
-
-    return result_ts
+    builder = arg_builder.ArgBuilder(ts.dump_tables())
+    builder.add_group(paired_results, allele_mapper, provenance_record)
+    return builder.tree_sequence()

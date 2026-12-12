@@ -34,7 +34,7 @@ import pytest
 import tskit
 import tsls
 
-from tsinfer import config, matching, vcz
+from tsinfer import config, edge_bounds, matching, vcz
 
 POSITIONS = np.array([10, 20, 30, 40], dtype=np.int32)
 SEQUENCE_LENGTH = 100
@@ -349,7 +349,13 @@ class TestUltimateRootCheck:
     def test_node0_with_other_child(self, root_ts):
         tables = root_ts.dump_tables()
         child = tables.nodes.add_row(time=1)
-        tables.edges.add_row(10, SEQUENCE_LENGTH, 0, child)
+        tables.edges.add_row(
+            10,
+            SEQUENCE_LENGTH,
+            0,
+            child,
+            metadata=edge_bounds.metadata(10, 10, SEQUENCE_LENGTH, SEQUENCE_LENGTH),
+        )
         tables.sort()
         with pytest.raises(ValueError, match="node 0 to be the ultimate root"):
             matching.check_ultimate_root(tables.tree_sequence())
@@ -357,7 +363,13 @@ class TestUltimateRootCheck:
     def test_node0_is_a_child(self, root_ts):
         tables = root_ts.dump_tables()
         parent = tables.nodes.add_row(time=10)
-        tables.edges.add_row(10, SEQUENCE_LENGTH, parent, 0)
+        tables.edges.add_row(
+            10,
+            SEQUENCE_LENGTH,
+            parent,
+            0,
+            metadata=edge_bounds.metadata(10, 10, SEQUENCE_LENGTH, SEQUENCE_LENGTH),
+        )
         tables.sort()
         with pytest.raises(ValueError, match="node 0 to be the ultimate root"):
             matching.check_ultimate_root(tables.tree_sequence())
@@ -422,6 +434,28 @@ class TestMatcher:
         assert results[1].path == [matching.PathSegment(0, SEQUENCE_LENGTH, 5)]
         for result in results:
             assert result.mutations == []
+
+    def test_ambiguous_breakpoint_bounds(self, panel_ts, allele_mapper, tmp_path):
+        # Both donors can explain the missing interior sites.
+        pairs = _match(panel_ts, allele_mapper, [[1, -1, -1, 3]])
+        called, first = pairs[0][1].path
+        assert (called.left_min, called.left_max) == (20, 40)
+        assert called.left_min <= called.left <= called.left_max
+        assert first.left_min == first.left_max == first.left == 0
+        updated = matching.extend_ts(
+            panel_ts, paired_results=pairs, allele_mapper=allele_mapper
+        )
+        checkpoint = tmp_path / "group.trees"
+        updated.dump(checkpoint)
+        updated = tskit.load(checkpoint)
+        edges = sorted(
+            (e for e in updated.edges() if e.child == panel_ts.num_nodes),
+            key=lambda e: e.left,
+        )
+        assert edges[0].metadata == edge_bounds.metadata(0, 0, 20, 40)
+        assert edges[1].metadata == edge_bounds.metadata(
+            20, 40, SEQUENCE_LENGTH, SEQUENCE_LENGTH
+        )
 
     def test_recombination(self, panel_ts, allele_mapper):
         (result,) = self.results(panel_ts, allele_mapper, [[1, 1, 1, 3]])

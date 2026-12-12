@@ -28,6 +28,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import weakref
 
 import helpers
 import msprime
@@ -36,7 +37,7 @@ import pandas as pd
 import pytest
 import tskit
 
-from tsinfer import ancestors, config, pipeline, vcz
+from tsinfer import ancestors, arg_builder, config, pipeline, vcz
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -449,7 +450,9 @@ class TestPostProcess:
         assert unsplit.nodes_time.max() == oldest_parent.time == virtual_root.time
         assert np.count_nonzero(unsplit.nodes_time == oldest_parent.time) == 1
 
+        assert unsplit.tables.edges.metadata.size == 0
         split = pipeline.post_process(medium_matched_ts, cfg, split_ultimate=True)
+        assert split.tables.edges.metadata_schema == tskit.MetadataSchema(None)
         np.testing.assert_array_equal(split.genotype_matrix(), unsplit.genotype_matrix())
         assert split.nodes_time.max() == virtual_root.time
         split_roots = np.flatnonzero(split.nodes_time == virtual_root.time)
@@ -1066,6 +1069,34 @@ class TestMatchOptions:
             child_edges = edges[edges.child == node]
             parents = sorted(int(p) for p in child_edges.parent)
             assert parents == sorted(seg["parent"] for seg in doc["path"])
+
+    @pytest.mark.parametrize("compress", [False, True])
+    def test_group_panel_lifetime(self, monkeypatch, compress, tmp_path):
+        cfg = self._setup()
+        cfg.match.workdir = str(tmp_path)
+        builders = []
+        snapshots = []
+        original_export = arg_builder.ArgBuilder.tree_sequence
+        original_add = arg_builder.ArgBuilder.add_group
+
+        def export(builder):
+            ts = original_export(builder)
+            snapshots.append(weakref.ref(ts))
+            return ts
+
+        def add(builder, *args, **kwargs):
+            # The index and its immutable panel are gone before the tables grow.
+            assert all(ref() is None for ref in snapshots)
+            builders.append((id(builder), id(builder.tables)))
+            return original_add(builder, *args, **kwargs)
+
+        monkeypatch.setattr(arg_builder.ArgBuilder, "tree_sequence", export)
+        monkeypatch.setattr(arg_builder.ArgBuilder, "add_group", add)
+        result = pipeline.match(cfg, path_compression=compress)
+        assert len(builders) > 1
+        assert len(set(builders)) == 1
+        assert len(snapshots) == len(builders) + 1
+        assert snapshots[-1]() is result
 
     def test_path_compression(self):
         """Path compression gives the same sample genotypes."""

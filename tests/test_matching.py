@@ -30,7 +30,7 @@ import numpy as np
 import pytest
 import tskit
 
-from tsinfer import config, matching, vcz
+from tsinfer import arg_builder, config, edge_bounds, matching, vcz
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -214,13 +214,13 @@ class TestMakeRootTs:
         )
         assert ts.num_mutations == 0
 
-    def test_sequence_length_float(self):
+    def test_fractional_edge_endpoint(self):
         positions = np.array([1, 2, 3], dtype=np.int32)
         intervals = np.array([[1, 4]], dtype=np.int32)
-        ts = matching.make_root_ts(
-            999.5, positions, intervals, allele_mapper=self._mapper(3)
-        )
-        assert ts.sequence_length == 999.5
+        with pytest.raises(ValueError, match="int32"):
+            matching.make_root_ts(
+                999.5, positions, intervals, allele_mapper=self._mapper(3)
+            )
 
     def test_node_metadata_schema_set(self):
         positions = np.array([10, 20, 30], dtype=np.int32)
@@ -1064,6 +1064,106 @@ class TestExtendTs:
             ],
             mutations=[],
         )
+
+    def test_incremental_export_and_checkpoint_bounds(self, tmp_path):
+        tables = self._root_ts().dump_tables()
+        # Stacked mutations on the same donor. The new leaf's back mutation
+        # must inherit the most recent one, even after earlier sites get rows.
+        donor = tables.nodes.add_row(time=0.75, metadata={})
+        tables.edges.add_row(
+            0, 100, 1, donor, metadata=edge_bounds.metadata(0, 0, 100, 100)
+        )
+        tables.mutations.add_row(site=2, node=donor, derived_state="T")
+        tables.mutations.add_row(site=2, node=donor, derived_state="A")
+        tables.sort()
+        tables.build_index()
+        tables.compute_mutation_parents()
+        builder = arg_builder.ArgBuilder(tables.tree_sequence().dump_tables())
+        path = [
+            matching.PathSegment(20, 100, donor, 10, 30),
+            matching.PathSegment(10, 20, 1, 10, 10),
+        ]
+        first = matching.MatchResult(path, [matching.Mutation(30, 1)])
+        second = matching.MatchResult(
+            [matching.PathSegment(10, 100, donor)],
+            [matching.Mutation(10, 1), matching.Mutation(30, 1)],
+        )
+        for i, result in enumerate([first, second]):
+            job = _make_job(haplotype_index=i, time=0.5)
+            builder.add_group([(job, result)], self.allele_mapper)
+            actual = builder.tree_sequence()
+            child = tables.nodes.add_row(
+                time=job.time,
+                flags=job.node_flags,
+                metadata={
+                    "source": job.source,
+                    "sample_id": job.sample_id,
+                    "ploidy_index": job.ploidy_index,
+                },
+            )
+            for seg in result.path:
+                rmin, rmax = (10, 30) if seg.right == 20 else (seg.right, seg.right)
+                tables.edges.add_row(
+                    seg.left,
+                    seg.right,
+                    seg.parent,
+                    child,
+                    metadata=edge_bounds.metadata(
+                        seg.left_min, seg.left_max, rmin, rmax
+                    ),
+                )
+            for mut in result.mutations:
+                tables.mutations.add_row(
+                    site=int(np.searchsorted(self.positions, mut.position)),
+                    node=child,
+                    derived_state="T",
+                )
+            tables.sort()
+            tables.build_index()
+            tables.compute_mutation_parents()
+            actual.tables.assert_equals(tables)
+            np.testing.assert_array_equal(
+                actual.indexes_edge_insertion_order, tables.indexes.edge_insertion_order
+            )
+            np.testing.assert_array_equal(
+                actual.indexes_edge_removal_order, tables.indexes.edge_removal_order
+            )
+        checkpoint = tmp_path / "group.trees"
+        actual.dump(checkpoint)
+        resumed = arg_builder.ArgBuilder(tskit.TableCollection.load(checkpoint))
+        resumed.tables.edges.assert_equals(actual.tables.edges)
+        resumed.add_group([], self.allele_mapper)
+        builder.add_group([], self.allele_mapper)
+        resumed.tables.assert_equals(builder.tables)
+
+    def test_empty_copying_path(self):
+        tables = self._root_ts().dump_tables()
+        builder = arg_builder.ArgBuilder(tables)
+        before = len(tables.edges)
+        builder.add_group(
+            [(_make_job(), matching.MatchResult([], []))], self.allele_mapper
+        )
+        assert builder.tables is tables
+        assert len(tables.edges) == before
+        assert builder.tree_sequence().num_nodes == 3
+
+    def test_failed_group_can_be_retried(self):
+        ts = self._root_ts()
+        builder = arg_builder.ArgBuilder(ts.dump_tables())
+        result = self._simple_match_result(1, len(self.positions))
+        result.mutations = [matching.Mutation(25, 1)]
+        job = _make_job()
+        result.path[0].parent = ts.num_nodes
+        with pytest.raises(ValueError, match="previous panel"):
+            builder.add_group([(job, result)], self.allele_mapper)
+        result.path[0].parent = 1
+        with pytest.raises(ValueError, match="inference site"):
+            builder.add_group([(job, result)], self.allele_mapper)
+        result.mutations = [matching.Mutation(20, 1)]
+        expected = arg_builder.ArgBuilder(ts.dump_tables())
+        expected.add_group([(job, result)], self.allele_mapper)
+        builder.add_group([(job, result)], self.allele_mapper)
+        builder.tables.assert_equals(expected.tables)
 
     def test_node_count_increases(self):
         ts = self._root_ts()

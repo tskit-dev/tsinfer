@@ -36,7 +36,15 @@ import psutil
 import tqdm
 import tskit
 
-from . import ancestors, arg_ops, config, grouping, matching, provenance
+from . import (
+    ancestors,
+    arg_builder,
+    config,
+    edge_bounds,
+    grouping,
+    matching,
+    provenance,
+)
 from . import vcz as vcz_mod
 
 logger = logging.getLogger(__name__)
@@ -400,7 +408,7 @@ def _setup_workdir(workdir, cfg, positions, reference_ts):
     the jobs and metadata rows are built and match-jobs.json is written.
 
     Returns (jobs, individual_metadata_rows, population_metadata_rows,
-             last_completed_group_idx, starting_ts_or_None).
+             last_completed_group_idx, starting_tables_or_None).
     """
 
     workdir = pathlib.Path(workdir)
@@ -412,10 +420,10 @@ def _setup_workdir(workdir, cfg, positions, reference_ts):
         group_index = int(path.stem.split("_")[1])
         max_group_index = max(group_index, max_group_index)
 
-    starting_ts = None
+    starting_tables = None
     if max_group_index >= 0:
         last_path = workdir / f"group_{max_group_index}.trees"
-        starting_ts = tskit.load(str(last_path))
+        starting_tables = tskit.TableCollection.load(last_path)
         logger.info("Resuming from group %d ", max_group_index)
         logger.info("Loading existing groups from %s", groups_path)
         jobs = _load_match_jobs(groups_path)
@@ -434,7 +442,7 @@ def _setup_workdir(workdir, cfg, positions, reference_ts):
         individual_metadata_rows,
         population_metadata_rows,
         max_group_index,
-        starting_ts,
+        starting_tables,
     )
 
 
@@ -461,7 +469,7 @@ def _compute_hmm_parameters(
 
 
 def _process_group(
-    ts: tskit.TreeSequence,
+    builder: arg_builder.ArgBuilder,
     *,
     group_idx: int,
     group_jobs: list,
@@ -474,11 +482,11 @@ def _process_group(
     config_str: str,
     progress: bool,
     hmm_parameters: dict[str, matching.HmmParameters],
-) -> tskit.TreeSequence:
-    """Match one group of haplotypes and return the extended tree sequence."""
+) -> None:
+    """Match one group and extend the persistent builder in place."""
     with provenance.TimingAndMemory() as tm:
         m = matching.Matcher(
-            ts,
+            builder.tree_sequence(),
             positions,
             allele_mapper=allele_mapper,
             hmm_parameters=hmm_parameters,
@@ -528,7 +536,7 @@ def _process_group(
                 )
                 last_mem_log = now
         pbar.close()
-        paired_results = sorted(results, key=lambda pair: pair[0].haplotype_index)
+        del m  # Release the previous tsls index before exporting the next panel.
 
     prov_dict = provenance.get_provenance_dict(
         command="match",
@@ -538,15 +546,14 @@ def _process_group(
         resources=tm.metrics.asdict(),
     )
 
-    result = matching.extend_ts(
-        ts,
-        paired_results=paired_results,
+    builder.add_group(
+        paired_results=results,
         allele_mapper=allele_mapper,
+        positions=positions,
         provenance_record=json.dumps(prov_dict),
     )
     if path_compression:
-        result = arg_ops.compress_paths(result)
-    return result
+        builder.compress_paths()
 
 
 def match(
@@ -592,7 +599,7 @@ def match(
     # 1. Get ordered MatchJob list (and workdir state if applicable)
     workdir = cfg.match.workdir
     last_completed_group = -1
-    workdir_starting_ts = None
+    workdir_starting_tables = None
     individual_metadata_rows: list[dict] = []
     population_metadata_rows: list[dict] = []
     if workdir is not None:
@@ -601,7 +608,7 @@ def match(
             individual_metadata_rows,
             population_metadata_rows,
             last_completed_group,
-            workdir_starting_ts,
+            workdir_starting_tables,
         ) = _setup_workdir(workdir, cfg, positions, reference_ts)
     else:
         jobs, individual_metadata_rows, population_metadata_rows = (
@@ -645,14 +652,14 @@ def match(
         stack.callback(reader.shutdown)
         allele_mapper = reader.allele_mapper
 
-        # 5. Build the starting TS: resume from a workdir checkpoint, start
+        # 5. Get the starting tables: resume from a workdir checkpoint, start
         # from the reference TS, or build a root TS.
         individuals = individual_metadata_rows if individual_metadata_rows else None
         populations = population_metadata_rows if population_metadata_rows else None
-        if workdir_starting_ts is not None:
-            ts = workdir_starting_ts
+        if workdir_starting_tables is not None:
+            tables = workdir_starting_tables
         elif reference_ts is not None:
-            ts = matching.prepare_reference_ts(
+            tables = matching.prepare_reference_tables(
                 reference_ts, individuals=individuals, populations=populations
             )
         else:
@@ -662,7 +669,7 @@ def match(
             )
             anc_times = np.asarray(anc_store["sample_time"][:], dtype=np.float64)
             max_anc_time = float(np.max(anc_times)) if len(anc_times) > 0 else 0.0
-            ts = matching.make_root_ts(
+            tables = matching.make_root_tables(
                 seq_len,
                 positions,
                 seq_intervals,
@@ -688,6 +695,9 @@ def match(
         completed_haps = 0
         config_str = cfg.format()
 
+        already_sorted = workdir_starting_tables is not None or reference_ts is None
+        del reference_ts, workdir_starting_tables
+        builder = arg_builder.ArgBuilder(tables, already_sorted=already_sorted)
         prev_written_group = None
         for group_idx in sorted_groups:
             group_jobs = groups_dict[group_idx]
@@ -713,8 +723,8 @@ def match(
                 "Group index %d (%d): %d haplotypes", group_idx, num_groups, num_in_group
             )
 
-            ts = _process_group(
-                ts,
+            _process_group(
+                builder,
                 group_idx=group_idx,
                 group_jobs=group_jobs,
                 positions=positions,
@@ -744,7 +754,10 @@ def match(
             if workdir is not None:
                 wd = pathlib.Path(workdir)
                 ts_path = wd / f"group_{group_idx}.trees"
-                ts.dump(str(ts_path))
+                # Publish only complete checkpoints.
+                pending = ts_path.with_suffix(".trees.tmp")
+                builder.dump(pending)
+                pending.replace(ts_path)
                 logger.info("Wrote checkpoint to %s", ts_path)
                 # Clean up previous group file unless keep_intermediates
                 if not cfg.match.keep_intermediates and prev_written_group is not None:
@@ -753,6 +766,7 @@ def match(
                         prev_path.unlink()
                 prev_written_group = group_idx
 
+    ts = builder.tree_sequence()
     logger.info(
         "Match complete: %d nodes, %d individuals",
         ts.num_nodes,
@@ -783,8 +797,12 @@ def post_process(
     if erase_flanks:
         ts = _erase_flanks(ts)
 
-    ts = ts.simplify()
-    return ts
+    if ts.tables.edges.metadata_schema == edge_bounds.SCHEMA:
+        tables = ts.dump_tables()
+        tables.edges.drop_metadata()
+        tables.simplify()
+        return tables.tree_sequence()
+    return ts.simplify()
 
 
 def _erase_flanks(ts: tskit.TreeSequence) -> tskit.TreeSequence:
@@ -795,10 +813,10 @@ def _erase_flanks(ts: tskit.TreeSequence) -> tskit.TreeSequence:
         return ts
 
     tables = ts.dump_tables()
-    edges = tables.edges.copy()
+    with_bounds = tables.edges.metadata_schema == edge_bounds.SCHEMA
     tables.edges.clear()
 
-    for edge in edges:
+    for edge in ts.edges():
         left = edge.left
         right = edge.right
         for iv_start, iv_end in intervals:
@@ -810,6 +828,9 @@ def _erase_flanks(ts: tskit.TreeSequence) -> tskit.TreeSequence:
                     right=clip_right,
                     parent=edge.parent,
                     child=edge.child,
+                    metadata=edge_bounds.clipped(edge, clip_left, clip_right)
+                    if with_bounds
+                    else edge.metadata,
                 )
 
     tables.sort()
@@ -850,7 +871,13 @@ def _split_ultimate(ts: tskit.TreeSequence) -> tskit.TreeSequence:
             tree = next(trees)
         new_root = tables.nodes.append(virtual_root)
         for child in tree.children(virtual_root.id):
-            tables.edges.add_row(left, right, new_root, child)
+            edge = ts.edge(tree.edge(child))
+            md = (
+                edge_bounds.clipped(edge, left, right)
+                if tables.edges.metadata_schema == edge_bounds.SCHEMA
+                else edge.metadata
+            )
+            tables.edges.add_row(left, right, new_root, child, metadata=md)
 
     # Move mutations on the ultimate and virtual roots to the split roots.
     mutation_nodes = tables.mutations.node
