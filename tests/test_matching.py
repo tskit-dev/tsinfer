@@ -17,7 +17,7 @@
 # along with tsinfer.  If not, see <http://www.gnu.org/licenses/>.
 #
 """
-Tests for tsinfer.matching: make_root_ts, Matcher, extend_ts.
+Tests for tsinfer.matching: root tables and the tsls matcher.
 """
 
 from __future__ import annotations
@@ -25,12 +25,13 @@ from __future__ import annotations
 import logging
 import re
 
+import helpers
 import msprime
 import numpy as np
 import pytest
 import tskit
 
-from tsinfer import config, matching, vcz
+from tsinfer import arg_builder, config, matching, vcz
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -104,36 +105,7 @@ class _ArrayReader:
 
 def _jobs(n):
     """Return *n* dummy MatchJobs (the reader ignores their content)."""
-    return [_make_job(haplotype_index=i) for i in range(n)]
-
-
-def _make_job(
-    haplotype_index=0,
-    source="test",
-    sample_id="s0",
-    ploidy_index=0,
-    time=0.5,
-    start_position=0,
-    end_position=100,
-    group=0,
-    node_flags=1,
-    individual_id=None,
-    population_id=None,
-):
-    """Create a MatchJob with sensible defaults for testing."""
-    return config.MatchJob(
-        haplotype_index=haplotype_index,
-        source=source,
-        sample_id=sample_id,
-        ploidy_index=ploidy_index,
-        time=time,
-        start_position=start_position,
-        end_position=end_position,
-        group=group,
-        node_flags=node_flags,
-        individual_id=individual_id,
-        population_id=population_id,
-    )
+    return [helpers.make_match_job(haplotype_index=i) for i in range(n)]
 
 
 def _hmm_params(positions, source_config=None):
@@ -144,98 +116,98 @@ def _hmm_params(positions, source_config=None):
 
 
 # ---------------------------------------------------------------------------
-# TestMakeRootTs
+# TestMakeRootTables
 # ---------------------------------------------------------------------------
 
 
-class TestMakeRootTs:
+class TestMakeRootTables:
     def _mapper(self, n):
         return vcz.AlleleMapper(n, [["A", "T"]] * n)
 
     def test_sequence_length(self):
         positions = np.array([10, 20, 30], dtype=np.int32)
         intervals = np.array([[10, 31]], dtype=np.int32)
-        ts = matching.make_root_ts(
+        tables = matching.make_root_tables(
             1000.0, positions, intervals, allele_mapper=self._mapper(3)
         )
-        assert ts.sequence_length == 1000.0
+        assert tables.sequence_length == 1000.0
 
     def test_num_nodes_two(self):
         positions = np.array([10, 20, 30], dtype=np.int32)
         intervals = np.array([[10, 31]], dtype=np.int32)
-        ts = matching.make_root_ts(
+        tables = matching.make_root_tables(
             1000.0, positions, intervals, allele_mapper=self._mapper(3)
         )
-        assert ts.num_nodes == 2
+        assert len(tables.nodes) == 2
 
     def test_sites_at_correct_positions(self):
         positions = np.array([5, 15, 25, 100], dtype=np.int32)
         intervals = np.array([[5, 101]], dtype=np.int32)
-        ts = matching.make_root_ts(
+        tables = matching.make_root_tables(
             200.0, positions, intervals, allele_mapper=self._mapper(4)
         )
-        assert ts.num_sites == 4
-        np.testing.assert_array_equal(ts.tables.sites.position, [5, 15, 25, 100])
+        assert len(tables.sites) == 4
+        np.testing.assert_array_equal(tables.sites.position, [5, 15, 25, 100])
 
     def test_sequence_intervals_in_metadata(self):
         positions = np.array([10, 20, 30], dtype=np.int32)
         intervals = np.array([[10, 31], [100, 200]], dtype=np.int32)
-        ts = matching.make_root_ts(
+        tables = matching.make_root_tables(
             500.0, positions, intervals, allele_mapper=self._mapper(3)
         )
-        meta = ts.metadata
+        meta = tables.metadata
         assert "sequence_intervals" in meta
         assert meta["sequence_intervals"] == [[10, 31], [100, 200]]
 
     def test_single_site(self):
         positions = np.array([42], dtype=np.int32)
         intervals = np.array([[42, 43]], dtype=np.int32)
-        ts = matching.make_root_ts(
+        tables = matching.make_root_tables(
             100.0, positions, intervals, allele_mapper=self._mapper(1)
         )
-        assert ts.num_sites == 1
-        assert ts.num_nodes == 2
-        assert ts.num_edges == 1
-        np.testing.assert_array_equal(ts.tables.sites.position, [42])
+        assert len(tables.sites) == 1
+        assert len(tables.nodes) == 2
+        assert len(tables.edges) == 1
+        np.testing.assert_array_equal(tables.sites.position, [42])
 
     def test_one_edge(self):
         positions = np.array([10, 20, 30], dtype=np.int32)
         intervals = np.array([[10, 31]], dtype=np.int32)
-        ts = matching.make_root_ts(
+        tables = matching.make_root_tables(
             1000.0, positions, intervals, allele_mapper=self._mapper(3)
         )
-        assert ts.num_edges == 1
+        assert len(tables.edges) == 1
 
     def test_no_mutations(self):
         positions = np.array([10, 20, 30], dtype=np.int32)
         intervals = np.array([[10, 31]], dtype=np.int32)
-        ts = matching.make_root_ts(
+        tables = matching.make_root_tables(
             1000.0, positions, intervals, allele_mapper=self._mapper(3)
         )
-        assert ts.num_mutations == 0
+        assert len(tables.mutations) == 0
 
-    def test_sequence_length_float(self):
+    def test_fractional_edge_endpoint(self):
         positions = np.array([1, 2, 3], dtype=np.int32)
         intervals = np.array([[1, 4]], dtype=np.int32)
-        ts = matching.make_root_ts(
-            999.5, positions, intervals, allele_mapper=self._mapper(3)
-        )
-        assert ts.sequence_length == 999.5
+        with pytest.raises(ValueError, match="int32"):
+            matching.make_root_tables(
+                999.5, positions, intervals, allele_mapper=self._mapper(3)
+            )
 
     def test_node_metadata_schema_set(self):
         positions = np.array([10, 20, 30], dtype=np.int32)
         intervals = np.array([[10, 31]], dtype=np.int32)
-        ts = matching.make_root_ts(
+        tables = matching.make_root_tables(
             1000.0, positions, intervals, allele_mapper=self._mapper(3)
         )
-        assert ts.tables.nodes.metadata_schema.schema is not None
-        for node in ts.nodes():
+        assert tables.nodes.metadata_schema.schema is not None
+        for node in tables.nodes:
             assert node.metadata == {}
 
     def test_individuals_and_populations(self):
         positions = np.array([10, 20, 30], dtype=np.int32)
         intervals = np.array([[10, 31]], dtype=np.int32)
-        ts = matching.make_root_ts(
+        tables = matching.make_root_tables(
             1000.0,
             positions,
             intervals,
@@ -243,18 +215,18 @@ class TestMakeRootTs:
             individuals=[{"sample_id": "a"}, {"sample_id": "b"}],
             populations=[{"name": "p"}],
         )
-        assert [ind.metadata for ind in ts.individuals()] == [
+        assert [ind.metadata for ind in tables.individuals] == [
             {"sample_id": "a"},
             {"sample_id": "b"},
         ]
-        assert [pop.metadata for pop in ts.populations()] == [{"name": "p"}]
+        assert [pop.metadata for pop in tables.populations] == [{"name": "p"}]
 
 
-class TestPrepareReferenceTs:
-    def _reference_ts(self):
+class TestPrepareReferenceTables:
+    def _reference_tables(self):
         positions = np.array([10, 20, 30], dtype=np.int32)
         intervals = np.array([[10, 31]], dtype=np.int32)
-        return matching.make_root_ts(
+        return matching.make_root_tables(
             1000.0,
             positions,
             intervals,
@@ -263,35 +235,37 @@ class TestPrepareReferenceTs:
         )
 
     def test_no_rows_returns_equal_ts(self):
-        ref = self._reference_ts()
-        ts = matching.prepare_reference_ts(ref)
-        ts.tables.assert_equals(ref.tables)
+        ref = self._reference_tables().tree_sequence()
+        tables = matching.prepare_reference_tables(ref)
+        tables.assert_equals(ref.tables)
 
     def test_appends_individuals(self):
-        ref = self._reference_ts()
-        ts = matching.prepare_reference_ts(ref, individuals=[{"sample_id": "new"}])
-        assert [ind.metadata for ind in ts.individuals()] == [
+        ref = self._reference_tables().tree_sequence()
+        tables = matching.prepare_reference_tables(
+            ref, individuals=[{"sample_id": "new"}]
+        )
+        assert [ind.metadata for ind in tables.individuals] == [
             {"sample_id": "existing"},
             {"sample_id": "new"},
         ]
         # Everything other than the individuals is unchanged
-        ts.tables.assert_equals(ref.tables, ignore_tables=["individuals"])
+        tables.assert_equals(ref.tables, ignore_tables=["individuals"])
 
     def test_populations_on_empty_table_get_json_schema(self):
-        ref = self._reference_ts()
-        ts = matching.prepare_reference_ts(ref, populations=[{"name": "p"}])
-        assert ts.tables.populations.metadata_schema.schema == {"codec": "json"}
-        assert ts.population(0).metadata == {"name": "p"}
+        ref = self._reference_tables().tree_sequence()
+        tables = matching.prepare_reference_tables(ref, populations=[{"name": "p"}])
+        assert tables.populations.metadata_schema.schema == {"codec": "json"}
+        assert tables.populations[0].metadata == {"name": "p"}
 
     def test_existing_population_schema_kept(self):
-        tables = self._reference_ts().dump_tables()
+        tables = self._reference_tables()
         schema = tskit.MetadataSchema.permissive_json()
         tables.populations.metadata_schema = schema
         tables.populations.add_row(metadata={"name": "old"})
         ref = tables.tree_sequence()
-        ts = matching.prepare_reference_ts(ref, populations=[{"name": "new"}])
-        assert ts.tables.populations.metadata_schema == schema
-        assert [pop.metadata for pop in ts.populations()] == [
+        tables = matching.prepare_reference_tables(ref, populations=[{"name": "new"}])
+        assert tables.populations.metadata_schema == schema
+        assert [pop.metadata for pop in tables.populations] == [
             {"name": "old"},
             {"name": "new"},
         ]
@@ -715,13 +689,13 @@ class TestMatcher:
         self.allele_mapper = vcz.AlleleMapper(3, [["A", "T"]] * 3)
 
     def _make_ts_with_root_only(self):
-        """Empty tree sequence (just sites, no nodes)."""
-        return matching.make_root_ts(
+        """Tree sequence with just the two roots and inference sites."""
+        return matching.make_root_tables(
             self.seq_len,
             self.positions,
             np.array([[10, 31]], dtype=np.int32),
             allele_mapper=self.allele_mapper,
-        )
+        ).tree_sequence()
 
     def _make_ts_with_one_ancestor(self, hap):
         """Tree sequence with virtual root + one ancestor haplotype."""
@@ -939,11 +913,6 @@ class TestMatcher:
         assert [m.position for m in r.mutations] == [30.0]
 
 
-# ---------------------------------------------------------------------------
-# TestExtendTs
-# ---------------------------------------------------------------------------
-
-
 class TestMatcherMultiallelic:
     """Matcher uses the real allele code of each mutation in the panel."""
 
@@ -952,12 +921,12 @@ class TestMatcherMultiallelic:
         self.seq_len = 100.0
         self.allele_mapper = vcz.AlleleMapper(3, [["A", "T", "G"]] * 3)
 
-    def _make_ts(self, haplotypes):
+    def _make_builder(self, haplotypes):
         """
         Panel with one node per haplotype (ids 2, 3, ...) under the virtual
         root, carrying a mutation to each non-zero allele code.
         """
-        ts = matching.make_root_ts(
+        tables = matching.make_root_tables(
             self.seq_len,
             self.positions,
             np.array([[10, 31]], dtype=np.int32),
@@ -973,15 +942,15 @@ class TestMatcherMultiallelic:
             ]
             path = [matching.PathSegment(left=10.0, right=self.seq_len, parent=1)]
             result = matching.MatchResult(path=path, mutations=mutations)
-            job = _make_job(haplotype_index=j, time=0.5, individual_id=None)
+            job = helpers.make_match_job(haplotype_index=j, time=0.5, individual_id=None)
             paired_results.append((job, result))
-        return matching.extend_ts(
-            ts, paired_results=paired_results, allele_mapper=self.allele_mapper
-        )
+        builder = arg_builder.ArgBuilder(tables)
+        builder.add_group(paired_results, self.allele_mapper)
+        return builder
 
-    def _match(self, ts, haplotypes):
+    def _match(self, builder, haplotypes):
         matcher = matching.Matcher(
-            ts,
+            builder.tree_sequence(),
             self.positions,
             allele_mapper=self.allele_mapper,
             hmm_parameters=_hmm_params(self.positions),
@@ -990,43 +959,46 @@ class TestMatcherMultiallelic:
         return [r for _, r in matcher.match(jobs, _ArrayReader(haplotypes))]
 
     def test_copy_second_derived_allele(self):
-        ts = self._make_ts([[0, 2, 0]])
-        (r,) = self._match(ts, [[0, 2, 0]])
+        builder = self._make_builder([[0, 2, 0]])
+        (r,) = self._match(builder, [[0, 2, 0]])
         assert r.mutations == []
         assert [s.parent for s in r.path] == [2]
 
     def test_mismatch_to_first_derived_allele(self):
-        ts = self._make_ts([[0, 2, 0]])
-        (r,) = self._match(ts, [[0, 1, 0]])
+        builder = self._make_builder([[0, 2, 0]])
+        (r,) = self._match(builder, [[0, 1, 0]])
         assert [(m.position, m.derived_state) for m in r.mutations] == [(20.0, 1)]
 
     def test_multiple_mutations_at_site(self):
-        ts = self._make_ts([[1, 1, 0], [0, 2, 1]])
-        assert ts.num_mutations == 4
-        assert list(ts.mutations_site) == [0, 1, 1, 2]
-        r1, r2 = self._match(ts, [[1, 1, 0], [0, 2, 1]])
+        builder = self._make_builder([[1, 1, 0], [0, 2, 1]])
+        assert len(builder.tables.mutations) == 4
+        assert list(builder.tables.mutations.site) == [0, 1, 1, 2]
+        r1, r2 = self._match(builder, [[1, 1, 0], [0, 2, 1]])
         assert r1.mutations == []
         assert [s.parent for s in r1.path] == [2]
         assert r2.mutations == []
         assert [s.parent for s in r2.path] == [3]
 
     def test_back_mutation_to_ancestral(self):
-        ts = self._make_ts([[1, 1, 1]])
+        builder = self._make_builder([[1, 1, 1]])
         result = matching.MatchResult(
             path=[matching.PathSegment(left=10.0, right=self.seq_len, parent=2)],
             mutations=[matching.Mutation(position=20.0, derived_state=0)],
         )
-        job = _make_job(time=0.25, individual_id=None)
-        ts = matching.extend_ts(
-            ts, paired_results=[(job, result)], allele_mapper=self.allele_mapper
-        )
-        assert list(ts.mutations_derived_state) == ["T", "T", "A", "T"]
-        (r,) = self._match(ts, [[1, 0, 1]])
+        job = helpers.make_match_job(time=0.25, individual_id=None)
+        builder.add_group([(job, result)], self.allele_mapper)
+        assert [m.derived_state for m in builder.tables.mutations] == [
+            "T",
+            "T",
+            "A",
+            "T",
+        ]
+        (r,) = self._match(builder, [[1, 0, 1]])
         assert r.mutations == []
         assert [s.parent for s in r.path] == [3]
 
     def test_unknown_derived_state(self):
-        tables = self._make_ts([[0, 0, 0]]).dump_tables()
+        tables = self._make_builder([[0, 0, 0]]).tables
         tables.mutations.add_row(site=1, node=2, derived_state="X")
         with pytest.raises(ValueError, match="not in its site's list of alleles"):
             matching.Matcher(
@@ -1037,312 +1009,13 @@ class TestMatcherMultiallelic:
             )
 
 
-class TestExtendTs:
-    def setup_method(self):
-        self.positions = np.array([10, 20, 30], dtype=np.int32)
-        self.seq_len = 100.0
-        self.intervals = np.array([[10, 31]], dtype=np.int32)
-        self.allele_mapper = vcz.AlleleMapper(3, [["A", "T"]] * 3)
-
-    def _root_ts(self, individuals=None, populations=None):
-        return matching.make_root_ts(
-            self.seq_len,
-            self.positions,
-            self.intervals,
-            individuals=individuals,
-            populations=populations,
-            allele_mapper=self.allele_mapper,
-        )
-
-    def _simple_match_result(self, parent_id, num_sites):
-        """A MatchResult that copies from parent_id across all sites."""
-        left_pos = float(self.positions[0])
-        right_pos = self.seq_len
-        return matching.MatchResult(
-            path=[
-                matching.PathSegment(left=left_pos, right=right_pos, parent=parent_id)
-            ],
-            mutations=[],
-        )
-
-    def test_node_count_increases(self):
-        ts = self._root_ts()
-        assert ts.num_nodes == 2  # ultimate root + virtual root
-
-        job = _make_job(time=0.5)
-        ts2 = matching.extend_ts(
-            ts,
-            paired_results=[(job, self._simple_match_result(1, len(self.positions)))],
-            allele_mapper=self.allele_mapper,
-        )
-        assert ts2.num_nodes == 3
-
-    def test_edges_present_after_extend(self):
-        ts = self._root_ts()
-        job = _make_job(time=0.5)
-        ts2 = matching.extend_ts(
-            ts,
-            paired_results=[(job, self._simple_match_result(1, len(self.positions)))],
-            allele_mapper=self.allele_mapper,
-        )
-        assert ts2.num_edges > 0
-
-    def test_mutations_present_after_extend(self):
-        ts = self._root_ts()
-        result_with_mut = matching.MatchResult(
-            path=[matching.PathSegment(left=10.0, right=100.0, parent=1)],
-            mutations=[matching.Mutation(position=20.0, derived_state=1)],
-        )
-        job = _make_job(time=0.5)
-        ts2 = matching.extend_ts(
-            ts,
-            paired_results=[(job, result_with_mut)],
-            allele_mapper=self.allele_mapper,
-        )
-        assert ts2.num_mutations > 0
-
-    def test_individual_creation_diploid(self):
-        individuals = [{"source": "test", "sample_id": "s0"}]
-        ts = self._root_ts(individuals=individuals)
-        r1 = self._simple_match_result(1, len(self.positions))
-        r2 = self._simple_match_result(1, len(self.positions))
-        j1 = _make_job(
-            haplotype_index=0,
-            time=0.0,
-            ploidy_index=0,
-            sample_id="s0",
-            individual_id=0,
-        )
-        j2 = _make_job(
-            haplotype_index=1,
-            time=0.0,
-            ploidy_index=1,
-            sample_id="s0",
-            individual_id=0,
-        )
-        ts2 = matching.extend_ts(
-            ts,
-            paired_results=[(j1, r1), (j2, r2)],
-            allele_mapper=self.allele_mapper,
-        )
-        assert ts2.num_individuals == 1
-        ind = list(ts2.individuals())[0]
-        assert len(ind.nodes) == 2
-
-    def test_metadata_preserved(self):
-        ts = self._root_ts()
-        assert "sequence_intervals" in ts.metadata
-        job = _make_job(time=0.5)
-        ts2 = matching.extend_ts(
-            ts,
-            paired_results=[(job, self._simple_match_result(1, len(self.positions)))],
-            allele_mapper=self.allele_mapper,
-        )
-        meta = ts2.metadata
-        assert "sequence_intervals" in meta
-
-    def test_no_individual_when_individual_id_none(self):
-        ts = self._root_ts()
-        r1 = self._simple_match_result(1, len(self.positions))
-        r2 = self._simple_match_result(1, len(self.positions))
-        j1 = _make_job(haplotype_index=0, time=0.0, individual_id=None)
-        j2 = _make_job(haplotype_index=1, time=0.0, individual_id=None)
-        ts2 = matching.extend_ts(
-            ts,
-            paired_results=[(j1, r1), (j2, r2)],
-            allele_mapper=self.allele_mapper,
-        )
-        assert ts2.num_individuals == 0
-
-    def test_sites_preserved(self):
-        ts = self._root_ts()
-        job = _make_job(time=0.5)
-        ts2 = matching.extend_ts(
-            ts,
-            paired_results=[(job, self._simple_match_result(1, len(self.positions)))],
-            allele_mapper=self.allele_mapper,
-        )
-        assert ts2.num_sites == len(self.positions)
-        np.testing.assert_array_equal(ts2.tables.sites.position, self.positions)
-
-    def test_multiple_individuals(self):
-        individuals = [
-            {"source": "test", "sample_id": "s0"},
-            {"source": "test", "sample_id": "s1"},
-        ]
-        ts = self._root_ts(individuals=individuals)
-        results = [self._simple_match_result(1, len(self.positions)) for _ in range(4)]
-        jobs = [
-            _make_job(
-                haplotype_index=i,
-                time=0.0,
-                ploidy_index=i % 2,
-                sample_id="s0" if i < 2 else "s1",
-                individual_id=0 if i < 2 else 1,
-            )
-            for i in range(4)
-        ]
-        ts2 = matching.extend_ts(
-            ts,
-            paired_results=list(zip(jobs, results)),
-            allele_mapper=self.allele_mapper,
-        )
-        assert ts2.num_individuals == 2
-
-    def test_node_metadata_from_job(self):
-        ts = self._root_ts()
-        job = _make_job(
-            time=0.5,
-            source="my_source",
-            sample_id="sample_42",
-            ploidy_index=1,
-        )
-        result = self._simple_match_result(1, len(self.positions))
-        ts2 = matching.extend_ts(
-            ts, paired_results=[(job, result)], allele_mapper=self.allele_mapper
-        )
-        # New node is the last one added (node 2)
-        node_meta = ts2.node(2).metadata
-        assert node_meta["source"] == "my_source"
-        assert node_meta["sample_id"] == "sample_42"
-        assert node_meta["ploidy_index"] == 1
-
-    def test_mixed_ploidy_individuals(self):
-        """2 diploid nodes + 1 haploid node → 2 individuals."""
-        individuals = [
-            {"source": "test", "sample_id": "diploid"},
-            {"source": "test", "sample_id": "haploid"},
-        ]
-        ts = self._root_ts(individuals=individuals)
-        results = [self._simple_match_result(1, len(self.positions)) for _ in range(3)]
-        jobs = [
-            _make_job(
-                haplotype_index=0,
-                time=0.0,
-                ploidy_index=0,
-                sample_id="diploid",
-                individual_id=0,
-            ),
-            _make_job(
-                haplotype_index=1,
-                time=0.0,
-                ploidy_index=1,
-                sample_id="diploid",
-                individual_id=0,
-            ),
-            _make_job(
-                haplotype_index=2,
-                time=0.0,
-                ploidy_index=0,
-                sample_id="haploid",
-                individual_id=1,
-            ),
-        ]
-        ts2 = matching.extend_ts(
-            ts,
-            paired_results=list(zip(jobs, results)),
-            allele_mapper=self.allele_mapper,
-        )
-        assert ts2.num_individuals == 2
-        node_counts = sorted(len(ind.nodes) for ind in ts2.individuals())
-        assert node_counts == [1, 2]
-
-    def test_individuals_across_sources(self):
-        """Same sample_id in different sources → 2 separate individuals."""
-        individuals = [
-            {"source": "src_a", "sample_id": "s0"},
-            {"source": "src_b", "sample_id": "s0"},
-        ]
-        ts = self._root_ts(individuals=individuals)
-        results = [self._simple_match_result(1, len(self.positions)) for _ in range(2)]
-        jobs = [
-            _make_job(
-                haplotype_index=0,
-                time=0.0,
-                source="src_a",
-                sample_id="s0",
-                individual_id=0,
-            ),
-            _make_job(
-                haplotype_index=1,
-                time=0.0,
-                source="src_b",
-                sample_id="s0",
-                individual_id=1,
-            ),
-        ]
-        ts2 = matching.extend_ts(
-            ts,
-            paired_results=list(zip(jobs, results)),
-            allele_mapper=self.allele_mapper,
-        )
-        assert ts2.num_individuals == 2
-
-    def test_individual_metadata(self):
-        """Each individual carries source and sample_id in its metadata."""
-        individuals = [{"source": "my_src", "sample_id": "sam1"}]
-        ts = self._root_ts(individuals=individuals)
-        r = self._simple_match_result(1, len(self.positions))
-        job = _make_job(
-            haplotype_index=0,
-            time=0.0,
-            source="my_src",
-            sample_id="sam1",
-            individual_id=0,
-        )
-        ts2 = matching.extend_ts(
-            ts, paired_results=[(job, r)], allele_mapper=self.allele_mapper
-        )
-        assert ts2.num_individuals == 1
-        ind_meta = ts2.individual(0).metadata
-        assert ind_meta["source"] == "my_src"
-        assert ind_meta["sample_id"] == "sam1"
-
-    def test_node_order_by_haplotype_index(self):
-        """Nodes within an individual are ordered by haplotype_index."""
-        individuals = [{"source": "test", "sample_id": "s0"}]
-        ts = self._root_ts(individuals=individuals)
-        results = [self._simple_match_result(1, len(self.positions)) for _ in range(2)]
-        # Pass jobs in reverse haplotype_index order
-        jobs = [
-            _make_job(
-                haplotype_index=5,
-                time=0.0,
-                ploidy_index=1,
-                sample_id="s0",
-                individual_id=0,
-            ),
-            _make_job(
-                haplotype_index=3,
-                time=0.0,
-                ploidy_index=0,
-                sample_id="s0",
-                individual_id=0,
-            ),
-        ]
-        ts2 = matching.extend_ts(
-            ts,
-            paired_results=list(zip(jobs, results)),
-            allele_mapper=self.allele_mapper,
-        )
-        assert ts2.num_individuals == 1
-        ind = ts2.individual(0)
-        # Node added from haplotype_index=3 should come before haplotype_index=5
-        assert len(ind.nodes) == 2
-        # The node with ploidy_index=0 (haplotype_index=3) should be first
-        n0_meta = ts2.node(ind.nodes[0]).metadata
-        n1_meta = ts2.node(ind.nodes[1]).metadata
-        assert n0_meta["ploidy_index"] == 0
-        assert n1_meta["ploidy_index"] == 1
-
-
 # ---------------------------------------------------------------------------
-# TestMatcherExtendCycle
+# TestMatchingGroups
 # ---------------------------------------------------------------------------
 
 
-class TestMatcherExtendCycle:
-    """Integration tests: make_root_ts → extend_ts (root) → Matcher → extend_ts."""
+class TestMatchingGroups:
+    """Match successive groups against snapshots of the same builder."""
 
     def setup_method(self):
         self.positions = np.array([10, 20, 30, 40, 50], dtype=np.int32)
@@ -1351,19 +1024,20 @@ class TestMatcherExtendCycle:
         self.num_sites = 5
         self.allele_mapper = vcz.AlleleMapper(5, [["A", "T"]] * 5)
 
-    def _build_root_ts(self):
-        """Create a root TS with ultimate root + virtual root (2 nodes)."""
-        return matching.make_root_ts(
+    def _make_builder(self):
+        """Start a panel with the ultimate root and virtual root."""
+        tables = matching.make_root_tables(
             self.seq_len,
             self.positions,
             self.intervals,
             allele_mapper=self.allele_mapper,
         )
+        return arg_builder.ArgBuilder(tables)
 
-    def _match_and_pair(self, ts, haplotypes):
-        """Match haplotypes against ts and return paired_results list."""
+    def _match_and_pair(self, builder, haplotypes):
+        """Match the group against the current panel."""
         matcher = matching.Matcher(
-            ts,
+            builder.tree_sequence(),
             self.positions,
             allele_mapper=self.allele_mapper,
             hmm_parameters=_hmm_params(self.positions),
@@ -1373,34 +1047,33 @@ class TestMatcherExtendCycle:
 
     def test_node_time_correct_after_cycle(self):
         """Node times in the output TS should match the input times."""
-        ts = self._build_root_ts()
+        builder = self._make_builder()
         ancestor_hap = np.array([0, 1, 0, 1, 0], dtype=np.int8)
-        paired = self._match_and_pair(ts, [ancestor_hap])
-        job = _make_job(time=0.5, individual_id=None)
+        paired = self._match_and_pair(builder, [ancestor_hap])
+        job = helpers.make_match_job(time=0.5, individual_id=None)
         paired_results = [(job, paired[0][1])]
-        ts2 = matching.extend_ts(
-            ts, paired_results=paired_results, allele_mapper=self.allele_mapper
+        builder.add_group(
+            paired_results=paired_results, allele_mapper=self.allele_mapper
         )
-        node_times = [n.time for n in ts2.nodes()]
+        node_times = builder.tables.nodes.time
         assert 1.0 in node_times
         assert 0.5 in node_times
 
     def test_matching_after_two_extends(self):
         """After adding ancestor, matching a similar haplotype gives a path."""
-        ts = self._build_root_ts()
+        builder = self._make_builder()
         ancestor_hap = np.array([0, 0, 1, 1, 0], dtype=np.int8)
-        paired = self._match_and_pair(ts, [ancestor_hap])
-        job = _make_job(time=0.5, individual_id=None)
-        ts2 = matching.extend_ts(
-            ts,
+        paired = self._match_and_pair(builder, [ancestor_hap])
+        job = helpers.make_match_job(time=0.5, individual_id=None)
+        builder.add_group(
             paired_results=[(job, paired[0][1])],
             allele_mapper=self.allele_mapper,
         )
 
-        # Now match a sample against ts2
+        # Now match a sample against the updated panel
         sample_hap = np.array([0, 0, 1, 1, 0], dtype=np.int8)
         matcher2 = matching.Matcher(
-            ts2,
+            builder.tree_sequence(),
             self.positions,
             allele_mapper=self.allele_mapper,
             hmm_parameters=_hmm_params(self.positions),
@@ -1410,50 +1083,46 @@ class TestMatcherExtendCycle:
         assert len(r.path) > 0
 
     def test_num_nodes_accumulates(self):
-        """Each extend_ts call should add the expected number of nodes."""
-        ts = self._build_root_ts()
-        assert ts.num_nodes == 2
+        """Each group should add the expected number of nodes."""
+        builder = self._make_builder()
+        assert len(builder.tables.nodes) == 2
 
         hap1 = np.array([[0, 1, 0, 0, 1]], dtype=np.int8)
-        paired1 = self._match_and_pair(ts, hap1)
-        job1 = _make_job(time=0.7, haplotype_index=0, individual_id=None)
-        ts2 = matching.extend_ts(
-            ts,
+        paired1 = self._match_and_pair(builder, hap1)
+        job1 = helpers.make_match_job(time=0.7, haplotype_index=0, individual_id=None)
+        builder.add_group(
             paired_results=[(job1, paired1[0][1])],
             allele_mapper=self.allele_mapper,
         )
-        assert ts2.num_nodes == 3
+        assert len(builder.tables.nodes) == 3
 
         hap2 = np.array([[1, 0, 0, 1, 0]], dtype=np.int8)
-        paired2 = self._match_and_pair(ts2, hap2)
-        job2 = _make_job(time=0.5, haplotype_index=1, individual_id=None)
-        ts3 = matching.extend_ts(
-            ts2,
+        paired2 = self._match_and_pair(builder, hap2)
+        job2 = helpers.make_match_job(time=0.5, haplotype_index=1, individual_id=None)
+        builder.add_group(
             paired_results=[(job2, paired2[0][1])],
             allele_mapper=self.allele_mapper,
         )
-        assert ts3.num_nodes == 4
+        assert len(builder.tables.nodes) == 4
 
         sample_hap = np.array([[0, 1, 0, 0, 1]], dtype=np.int8)
-        paired3 = self._match_and_pair(ts3, sample_hap)
-        job3 = _make_job(time=0.0, haplotype_index=2, individual_id=None)
-        ts4 = matching.extend_ts(
-            ts3,
+        paired3 = self._match_and_pair(builder, sample_hap)
+        job3 = helpers.make_match_job(time=0.0, haplotype_index=2, individual_id=None)
+        builder.add_group(
             paired_results=[(job3, paired3[0][1])],
             allele_mapper=self.allele_mapper,
         )
-        assert ts4.num_nodes == 5
+        assert len(builder.tables.nodes) == 5
 
     def test_metadata_survives_multiple_cycles(self):
-        """sequence_intervals metadata should survive multiple extend_ts calls."""
-        ts = self._build_root_ts()
+        """sequence_intervals metadata should survive matching."""
+        builder = self._make_builder()
         hap = np.array([[0, 1, 0, 0, 1]], dtype=np.int8)
-        paired = self._match_and_pair(ts, hap)
-        job = _make_job(time=0.5, individual_id=None)
-        ts2 = matching.extend_ts(
-            ts,
+        paired = self._match_and_pair(builder, hap)
+        job = helpers.make_match_job(time=0.5, individual_id=None)
+        builder.add_group(
             paired_results=[(job, paired[0][1])],
             allele_mapper=self.allele_mapper,
         )
-        assert "sequence_intervals" in ts2.metadata
-        assert ts2.metadata["sequence_intervals"] == [[10, 51]]
+        assert "sequence_intervals" in builder.tables.metadata
+        assert builder.tables.metadata["sequence_intervals"] == [[10, 51]]

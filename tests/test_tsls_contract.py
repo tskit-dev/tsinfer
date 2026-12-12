@@ -34,7 +34,7 @@ import pytest
 import tskit
 import tsls
 
-from tsinfer import config, matching, vcz
+from tsinfer import arg_builder, config, matching, vcz
 
 POSITIONS = np.array([10, 20, 30, 40], dtype=np.int32)
 SEQUENCE_LENGTH = 100
@@ -93,20 +93,14 @@ def _match(ts, allele_mapper, haplotypes, time=0.0, num_threads=1, params=None):
     return sorted(results, key=lambda pair: pair[0].haplotype_index)
 
 
-def _extend(ts, allele_mapper, haplotypes, time):
-    """Match the haplotypes and add them to ts."""
-    paired = _match(ts, allele_mapper, haplotypes, time=time)
-    return matching.extend_ts(ts, paired_results=paired, allele_mapper=allele_mapper)
-
-
 @pytest.fixture
 def allele_mapper():
     return vcz.AlleleMapper(len(POSITIONS), ALLELE_TABLE)
 
 
 @pytest.fixture
-def root_ts(allele_mapper):
-    return matching.make_root_ts(
+def root_tables(allele_mapper):
+    return matching.make_root_tables(
         SEQUENCE_LENGTH,
         POSITIONS,
         np.array([[10, 41]], dtype=np.int32),
@@ -116,10 +110,18 @@ def root_ts(allele_mapper):
 
 
 @pytest.fixture
-def panel_ts(root_ts, allele_mapper):
+def root_ts(root_tables):
+    return root_tables.tree_sequence()
+
+
+@pytest.fixture
+def panel_ts(root_tables, allele_mapper):
     """Nodes 0 and 1 are the roots, 2-3 the old and 4-5 the young ancestors."""
-    ts = _extend(root_ts, allele_mapper, OLD_ANCESTORS, time=2)
-    return _extend(ts, allele_mapper, YOUNG_ANCESTORS, time=1)
+    builder = arg_builder.ArgBuilder(root_tables)
+    for haplotypes, time in [(OLD_ANCESTORS, 2), (YOUNG_ANCESTORS, 1)]:
+        pairs = _match(builder.tree_sequence(), allele_mapper, haplotypes, time=time)
+        builder.add_group(pairs, allele_mapper)
+    return builder.tree_sequence()
 
 
 def node_haplotypes(ts, allele_mapper):
@@ -349,30 +351,42 @@ class TestUltimateRootCheck:
     def test_node0_with_other_child(self, root_ts):
         tables = root_ts.dump_tables()
         child = tables.nodes.add_row(time=1)
-        tables.edges.add_row(10, SEQUENCE_LENGTH, 0, child)
+        tables.edges.add_row(
+            10,
+            SEQUENCE_LENGTH,
+            0,
+            child,
+            metadata=arg_builder.edge_metadata(10, 10, SEQUENCE_LENGTH, SEQUENCE_LENGTH),
+        )
         tables.sort()
         with pytest.raises(ValueError, match="node 0 to be the ultimate root"):
-            matching.check_ultimate_root(tables.tree_sequence())
+            matching.check_ultimate_root(tables)
 
     def test_node0_is_a_child(self, root_ts):
         tables = root_ts.dump_tables()
         parent = tables.nodes.add_row(time=10)
-        tables.edges.add_row(10, SEQUENCE_LENGTH, parent, 0)
+        tables.edges.add_row(
+            10,
+            SEQUENCE_LENGTH,
+            parent,
+            0,
+            metadata=arg_builder.edge_metadata(10, 10, SEQUENCE_LENGTH, SEQUENCE_LENGTH),
+        )
         tables.sort()
         with pytest.raises(ValueError, match="node 0 to be the ultimate root"):
-            matching.check_ultimate_root(tables.tree_sequence())
+            matching.check_ultimate_root(tables)
 
     def test_mutation_on_node1(self, root_ts):
         tables = root_ts.dump_tables()
         tables.mutations.add_row(site=0, node=1, derived_state="T")
         with pytest.raises(ValueError, match="no mutations on either node"):
-            matching.check_ultimate_root(tables.tree_sequence())
+            matching.check_ultimate_root(tables)
 
-    def test_matcher_checks(self, root_ts, allele_mapper):
+    def test_external_reference_checked(self, root_ts):
         tables = root_ts.dump_tables()
         tables.mutations.add_row(site=0, node=1, derived_state="T")
         with pytest.raises(ValueError, match="no mutations on either node"):
-            _match(tables.tree_sequence(), allele_mapper, [[0, 0, 0, 0]])
+            matching.prepare_reference_tables(tables.tree_sequence())
 
 
 class TestMatcher:
@@ -422,6 +436,27 @@ class TestMatcher:
         assert results[1].path == [matching.PathSegment(0, SEQUENCE_LENGTH, 5)]
         for result in results:
             assert result.mutations == []
+
+    def test_ambiguous_breakpoint_bounds(self, panel_ts, allele_mapper, tmp_path):
+        # Both donors can explain the missing interior sites.
+        pairs = _match(panel_ts, allele_mapper, [[1, -1, -1, 3]])
+        called, first = pairs[0][1].path
+        assert (called.left_min, called.left_max) == (20, 40)
+        assert called.left_min <= called.left <= called.left_max
+        assert first.left_min == first.left_max == first.left == 0
+        builder = arg_builder.ArgBuilder(panel_ts.dump_tables())
+        builder.add_group(pairs, allele_mapper)
+        checkpoint = tmp_path / "group.trees"
+        builder.dump(checkpoint)
+        updated = tskit.load(checkpoint)
+        edges = sorted(
+            (e for e in updated.edges() if e.child == panel_ts.num_nodes),
+            key=lambda e: e.left,
+        )
+        assert edges[0].metadata == arg_builder.edge_metadata(0, 0, 20, 40)
+        assert edges[1].metadata == arg_builder.edge_metadata(
+            20, 40, SEQUENCE_LENGTH, SEQUENCE_LENGTH
+        )
 
     def test_recombination(self, panel_ts, allele_mapper):
         (result,) = self.results(panel_ts, allele_mapper, [[1, 1, 1, 3]])

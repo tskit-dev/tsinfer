@@ -2013,7 +2013,7 @@ class AlleleMapper:
         return np.array([len(t) for t in self._allele_table], dtype=np.uint64)
 
     def site_alleles_array(self) -> np.ndarray:
-        """Return (num_sites, max_alleles) object array for extend_ts."""
+        """Return (num_sites, max_alleles) object array of allele strings."""
         return self._forward.copy()
 
     def forward_map(self) -> np.ndarray:

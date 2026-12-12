@@ -96,7 +96,7 @@ sources in `lib/`.
 ### Build and test
 
     uv sync                         # creates the environment and builds _tsinfer
-    uv run pytest tests/test_matching.py::TestMakeRootTs::test_sequence_length
+    uv run pytest tests/test_matching.py::TestMakeRootTables::test_sequence_length
     uv run pytest tests/test_matching.py
     uv run pytest                   # full suite
     uv run prek --all-files         # ruff, clang-format, zizmor
@@ -142,9 +142,8 @@ from `pipeline.py`, one for each stage of inference:
 2. `match` (`pipeline.py`, `matching.py`) matches ancestors against each
    other, then samples against the ancestor tree sequence. It uses the Li
    and Stephens HMM from the [tsls](https://github.com/tskit-dev/tsls)
-   package, and extends the tree sequence group by group with tskit tables
-   (`extend_ts`). Ancestors are grouped for parallel matching by
-   `grouping.py`.
+   package. One `ArgBuilder` owns the tskit tables across matching groups.
+   Ancestors are grouped for parallel matching by `grouping.py`.
 3. `post_process` (`pipeline.py`) cleans up the raw inferred tree sequence.
 
 `run()` in `pipeline.py` chains the three stages:

@@ -188,7 +188,7 @@ def build_perfect_ancestors(ts):
     A = A[ts.num_samples :][::-1]
     ancestors, start, end, focal_sites = get_ancestor_descriptors(A)
 
-    # Skip ancestors[0] — the all-zeros root — make_root_ts() creates one.
+    # Skip ancestors[0] — the all-zeros root — make_root_tables() creates one.
     # get_ancestor_descriptors prepends a synthetic root that doesn't
     # correspond to any original node, so ancestor indices 1..N map to the
     # rows of A that were kept.  We track which original rows those are
@@ -323,7 +323,10 @@ def assert_edges_equal(original_ts, inferred_ts):
     ]
     assert len(inf_samples) == original_ts.num_samples
 
-    inferred_simple = inferred_ts.simplify(samples=inf_samples)
+    tables = inferred_ts.dump_tables()
+    tables.edges.drop_metadata()
+    tables.simplify(samples=inf_samples)
+    inferred_simple = tables.tree_sequence()
     original_simple = original_ts.simplify()
 
     orig_edges = set()
