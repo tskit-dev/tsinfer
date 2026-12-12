@@ -32,7 +32,7 @@ import psutil
 import tskit
 import tsls
 
-from . import config, vcz
+from . import config, edge_bounds, vcz
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,17 @@ class PathSegment:
     left: float  # absolute genomic position
     right: float  # absolute genomic position
     parent: int  # node id in the reference tree sequence
+
+    # Inclusive site positions for the called breakpoint. A path supplied
+    # without uncertainty has a fixed left endpoint.
+    left_min: float | None = None
+    left_max: float | None = None
+
+    def __post_init__(self):
+        if self.left_min is None:
+            self.left_min = self.left
+        if self.left_max is None:
+            self.left_max = self.left
 
 
 @dataclasses.dataclass
@@ -207,12 +218,16 @@ def make_root_ts(
     # Node 1: virtual root
     tables.nodes.add_row(time=virtual_root_time, flags=0, metadata={})
 
+    tables.edges.metadata_schema = edge_bounds.SCHEMA
     if len(positions) > 0:
         tables.edges.add_row(
             left=float(positions[0]),
             right=float(sequence_length),
             parent=0,
             child=1,
+            metadata=edge_bounds.metadata(
+                positions[0], positions[0], sequence_length, sequence_length
+            ),
         )
 
     tables.sort()
@@ -251,6 +266,7 @@ def prepare_reference_ts(
     new rows by ids offset by the existing number of rows.
     """
     tables = reference_ts.dump_tables()
+    edge_bounds.initialise(tables.edges)
     _add_individuals_and_populations(tables, individuals, populations)
     return tables.tree_sequence()
 
@@ -333,11 +349,11 @@ class Matcher:
     def _match_one(self, hmm, job, reader) -> tuple:
         """
         Match a single haplotype: read, run HMM, convert to result. The
-        tsls.MatchingManager gives each call an Hmm that no other thread is
+        tsls.ViterbiManager gives each call a Viterbi that no other thread is
         using.
         """
         num_sites = self._num_sites
-        pos = self._positions.astype(np.float64)
+        pos = self._positions
 
         params = self._hmm_parameters[job.source]
 
@@ -353,15 +369,20 @@ class Matcher:
             end = int(non_missing[-1]) + 1
 
         t1 = time_.monotonic()
-        match = hmm.viterbi(h, params.recombination, params.mismatch, start, end)
+        match = hmm.run(h, params.recombination, params.mismatch, start, end)
         left, right, parent = copy_node1_for_node0(match.left, match.right, match.parent)
         match_out = match.matched_haplotype
         t_match = time_.monotonic() - t1
 
         # Build PathSegments from genomic-position edges
         path = []
+        # A merged run keeps the bounds attached to its surviving left endpoint.
+        bounds = {
+            x: (float(lo), float(hi))
+            for x, lo, hi in zip(match.left, match.left_min, match.left_max)
+        }
         for li, ri, pi in zip(left, right, parent):
-            path.append(PathSegment(left=float(li), right=float(ri), parent=int(pi)))
+            path.append(PathSegment(float(li), float(ri), int(pi), *bounds[li]))
 
         # Detect mutations and convert to absolute positions
         in_range = np.zeros(num_sites, dtype=bool)
@@ -385,7 +406,7 @@ class Matcher:
             start,
             end,
             hmm.total_memory / (1024 * 1024),
-            match.mean_traceback_size,
+            match.stats.mean_traceback_size,
         )
 
         return (job, MatchResult(path=path, mutations=mutations))
@@ -403,8 +424,8 @@ class Matcher:
         When *num_threads* > 1 the completion order may differ from the
         input *jobs* order.
 
-        The matches are run by a ``tsls.MatchingManager``, which keeps one
-        ``tsls.Hmm`` for each thread, so that the working memory of the
+        The matches are run by a ``tsls.ViterbiManager``, which keeps one
+        ``tsls.Viterbi`` for each thread, so that the working memory of the
         HMM is allocated once for the group and not for each haplotype.
 
         Parameters
@@ -422,7 +443,7 @@ class Matcher:
         def match_one(hmm, job):
             return self._match_one(hmm, job, reader)
 
-        with tsls.MatchingManager(
+        with tsls.ViterbiManager(
             self._index, num_threads=max(0, num_threads)
         ) as manager:
             yield from manager.run(match_one, jobs)
@@ -455,6 +476,7 @@ def extend_ts(
     paired_results = sorted(paired_results, key=lambda p: p[0].haplotype_index)
 
     tables = ts.dump_tables()
+    edge_bounds.initialise(tables.edges)
     pos_arr = tables.sites.position.astype(np.float64)
 
     # Add nodes, edges, and collect mutation data for each (job, result) pair
@@ -475,9 +497,17 @@ def extend_ts(
         )
         new_node_ids.append(node_id)
 
+        left_bounds = {s.left: (s.left_min, s.left_max) for s in result.path}
         for seg in result.path:
+            right_min, right_max = left_bounds.get(seg.right, (seg.right, seg.right))
             tables.edges.add_row(
-                left=seg.left, right=seg.right, parent=seg.parent, child=node_id
+                left=seg.left,
+                right=seg.right,
+                parent=seg.parent,
+                child=node_id,
+                metadata=edge_bounds.metadata(
+                    seg.left_min, seg.left_max, right_min, right_max
+                ),
             )
 
         for mut in result.mutations:

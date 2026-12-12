@@ -24,6 +24,8 @@ import collections
 import logging
 import time as time_
 
+from . import edge_bounds
+
 logger = logging.getLogger(__name__)
 
 PC_ANCESTOR_INCREMENT = 1.0 / (1 << 32)
@@ -64,7 +66,7 @@ def compress_paths(ts):
         path_map[key].append(child)
 
     # Groups with 2+ children sharing identical paths get a PC ancestor
-    compressed_children = set()
+    compressed_parent = {}
     new_edges = []
     num_pc_nodes = 0
     for path, children in path_map.items():
@@ -91,24 +93,32 @@ def compress_paths(ts):
         # Add edges from each original parent to the PC node
         for left, right, parent in path:
             new_edges.append((left, right, parent, pc_node))
-        # Add edges from PC node to each child
         for child in children:
-            for left, right, _ in path:
-                new_edges.append((left, right, pc_node, child))
-        compressed_children.update(children)
+            compressed_parent[child] = pc_node
 
-    # Rebuild edge table: drop edges for compressed children, add new ones
+    # Reparent each child's original segments, preserving its breakpoint evidence.
+    edge_bounds.initialise(tables.edges)
+    have_bounds = ts.tables.edges.metadata_schema == edge_bounds.SCHEMA
     tables.edges.clear()
     for edge in ts.edges():
-        if edge.child not in compressed_children:
-            tables.edges.add_row(
-                left=edge.left,
-                right=edge.right,
-                parent=edge.parent,
-                child=edge.child,
-            )
+        md = edge.metadata
+        if not have_bounds:
+            md = edge_bounds.metadata(edge.left, edge.left, edge.right, edge.right)
+        tables.edges.add_row(
+            edge.left,
+            edge.right,
+            compressed_parent.get(edge.child, edge.parent),
+            edge.child,
+            metadata=md,
+        )
     for left, right, parent, child in new_edges:
-        tables.edges.add_row(left=left, right=right, parent=parent, child=child)
+        tables.edges.add_row(
+            left,
+            right,
+            parent,
+            child,
+            metadata=edge_bounds.metadata(left, left, right, right),
+        )
 
     tables.sort()
     result = tables.tree_sequence()
@@ -117,7 +127,7 @@ def compress_paths(ts):
         "Path compression: %d PC nodes added, %d children compressed, "
         "edges %d -> %d, nodes %d -> %d (%.2fs)",
         num_pc_nodes,
-        len(compressed_children),
+        len(compressed_parent),
         original_num_edges,
         result.num_edges,
         original_num_nodes,

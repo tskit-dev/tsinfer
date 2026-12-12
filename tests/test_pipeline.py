@@ -449,7 +449,9 @@ class TestPostProcess:
         assert unsplit.nodes_time.max() == oldest_parent.time == virtual_root.time
         assert np.count_nonzero(unsplit.nodes_time == oldest_parent.time) == 1
 
+        assert unsplit.tables.edges.metadata.size == 0
         split = pipeline.post_process(medium_matched_ts, cfg, split_ultimate=True)
+        assert split.tables.edges.metadata_schema == tskit.MetadataSchema(None)
         np.testing.assert_array_equal(split.genotype_matrix(), unsplit.genotype_matrix())
         assert split.nodes_time.max() == virtual_root.time
         split_roots = np.flatnonzero(split.nodes_time == virtual_root.time)
