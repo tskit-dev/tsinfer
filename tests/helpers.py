@@ -69,6 +69,8 @@ import vcztools
 import zarr
 from zarr.core.dtype.npy.string import VariableLengthUTF8
 
+from tsinfer import config
+
 _VLEN_STR = VariableLengthUTF8()
 _ZARR_FORMAT = 2
 
@@ -540,4 +542,33 @@ def biallelic_sites_vcz(
         sequence_length=int(store["contig_length"][0]),
         contig_id=str(store["contig_id"][0]),
         sample_ids=sample_ids,
+    )
+
+
+def make_match_job(
+    haplotype_index=0,
+    source="test",
+    sample_id="s0",
+    ploidy_index=0,
+    time=0.5,
+    start_position=0,
+    end_position=100,
+    group=0,
+    node_flags=1,
+    individual_id=None,
+    population_id=None,
+):
+    """Create a MatchJob with sensible defaults for testing."""
+    return config.MatchJob(
+        haplotype_index=haplotype_index,
+        source=source,
+        sample_id=sample_id,
+        ploidy_index=ploidy_index,
+        time=time,
+        start_position=start_position,
+        end_position=end_position,
+        group=group,
+        node_flags=node_flags,
+        individual_id=individual_id,
+        population_id=population_id,
     )

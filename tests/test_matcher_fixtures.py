@@ -21,15 +21,14 @@ Matching fixtures: small tree sequences with known match results from the
 current AncestorMatcher.  These serve as regression tests when swapping
 to AncestorMatcher / MatcherIndexes.
 
-Each fixture builds a tree sequence using make_root_ts + extend_ts (the
-same path the real pipeline uses), then matches query haplotypes and
-asserts the exact path segments and mutations.
+Each fixture builds a tree sequence with the same persistent builder as the pipeline,
+then matches query haplotypes and asserts the exact path segments and mutations.
 """
 
 import numpy as np
 import pytest
 
-from tsinfer import config, matching, vcz
+from tsinfer import arg_builder, config, matching, vcz
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -76,8 +75,8 @@ def _match(ts, positions, query, allele_mapper):
     return path, mutations
 
 
-def _add_node(ts, time, path_segments, mutations, allele_mapper):
-    """Add a single ancestor node to *ts* via extend_ts."""
+def _add_node(builder, time, path_segments, mutations, allele_mapper):
+    """Add a single ancestor node to the panel."""
     job = config.MatchJob(
         haplotype_index=0,
         source="test",
@@ -93,9 +92,7 @@ def _add_node(ts, time, path_segments, mutations, allele_mapper):
         path=[matching.PathSegment(left, r, p) for left, r, p in path_segments],
         mutations=[matching.Mutation(pos, ds) for pos, ds in mutations],
     )
-    return matching.extend_ts(
-        ts, paired_results=[(job, result)], allele_mapper=allele_mapper
-    )
+    builder.add_group([(job, result)], allele_mapper)
 
 
 # ---------------------------------------------------------------------------
@@ -124,10 +121,11 @@ def _star_ts():
     positions = np.array([10, 20, 30], dtype=np.int32)
     am = vcz.AlleleMapper(3, [["A", "T"]] * 3)
     intervals = np.array([[10, 100]], dtype=np.int32)
-    ts = matching.make_root_ts(100.0, positions, intervals, allele_mapper=am)
-    ts = _add_node(ts, 0.5, [(10.0, 100.0, 1)], [(20.0, 1)], am)
-    ts = _add_node(ts, 0.3, [(10.0, 100.0, 1)], [(10.0, 1)], am)
-    return ts, positions, am
+    tables = matching.make_root_tables(100.0, positions, intervals, allele_mapper=am)
+    builder = arg_builder.ArgBuilder(tables)
+    _add_node(builder, 0.5, [(10.0, 100.0, 1)], [(20.0, 1)], am)
+    _add_node(builder, 0.3, [(10.0, 100.0, 1)], [(10.0, 1)], am)
+    return builder.tree_sequence(), positions, am
 
 
 def _binary_ts():
@@ -152,11 +150,12 @@ def _binary_ts():
     positions = np.array([10, 20, 30, 40], dtype=np.int32)
     am = vcz.AlleleMapper(4, [["A", "T"]] * 4)
     intervals = np.array([[10, 100]], dtype=np.int32)
-    ts = matching.make_root_ts(100.0, positions, intervals, allele_mapper=am)
-    ts = _add_node(ts, 0.7, [(10.0, 100.0, 1)], [(10.0, 1)], am)
-    ts = _add_node(ts, 0.4, [(10.0, 100.0, 2)], [(30.0, 1)], am)
-    ts = _add_node(ts, 0.2, [(10.0, 100.0, 2)], [(40.0, 1)], am)
-    return ts, positions, am
+    tables = matching.make_root_tables(100.0, positions, intervals, allele_mapper=am)
+    builder = arg_builder.ArgBuilder(tables)
+    _add_node(builder, 0.7, [(10.0, 100.0, 1)], [(10.0, 1)], am)
+    _add_node(builder, 0.4, [(10.0, 100.0, 2)], [(30.0, 1)], am)
+    _add_node(builder, 0.2, [(10.0, 100.0, 2)], [(40.0, 1)], am)
+    return builder.tree_sequence(), positions, am
 
 
 def _two_tree_ts():
@@ -182,10 +181,11 @@ def _two_tree_ts():
     positions = np.array([10, 20, 30, 40], dtype=np.int32)
     am = vcz.AlleleMapper(4, [["A", "T"]] * 4)
     intervals = np.array([[10, 100]], dtype=np.int32)
-    ts = matching.make_root_ts(100.0, positions, intervals, allele_mapper=am)
-    ts = _add_node(ts, 0.6, [(10.0, 100.0, 1)], [(10.0, 1)], am)
-    ts = _add_node(ts, 0.3, [(10.0, 30.0, 1), (30.0, 100.0, 2)], [(30.0, 1)], am)
-    return ts, positions, am
+    tables = matching.make_root_tables(100.0, positions, intervals, allele_mapper=am)
+    builder = arg_builder.ArgBuilder(tables)
+    _add_node(builder, 0.6, [(10.0, 100.0, 1)], [(10.0, 1)], am)
+    _add_node(builder, 0.3, [(10.0, 30.0, 1), (30.0, 100.0, 2)], [(30.0, 1)], am)
+    return builder.tree_sequence(), positions, am
 
 
 def _deep_chain_ts():
@@ -210,11 +210,12 @@ def _deep_chain_ts():
     positions = np.array([10, 20, 30, 40], dtype=np.int32)
     am = vcz.AlleleMapper(4, [["A", "T"]] * 4)
     intervals = np.array([[10, 100]], dtype=np.int32)
-    ts = matching.make_root_ts(100.0, positions, intervals, allele_mapper=am)
-    ts = _add_node(ts, 0.8, [(10.0, 100.0, 1)], [(10.0, 1)], am)
-    ts = _add_node(ts, 0.5, [(10.0, 100.0, 2)], [(20.0, 1)], am)
-    ts = _add_node(ts, 0.2, [(10.0, 100.0, 3)], [(30.0, 1)], am)
-    return ts, positions, am
+    tables = matching.make_root_tables(100.0, positions, intervals, allele_mapper=am)
+    builder = arg_builder.ArgBuilder(tables)
+    _add_node(builder, 0.8, [(10.0, 100.0, 1)], [(10.0, 1)], am)
+    _add_node(builder, 0.5, [(10.0, 100.0, 2)], [(20.0, 1)], am)
+    _add_node(builder, 0.2, [(10.0, 100.0, 3)], [(30.0, 1)], am)
+    return builder.tree_sequence(), positions, am
 
 
 # ---------------------------------------------------------------------------

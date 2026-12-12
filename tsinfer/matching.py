@@ -32,7 +32,7 @@ import psutil
 import tskit
 import tsls
 
-from . import arg_builder, config, edge_bounds, vcz
+from . import arg_builder, config, vcz
 
 logger = logging.getLogger(__name__)
 
@@ -168,26 +168,6 @@ def _rss_mib():
     return psutil.Process().memory_info().rss / (1024 * 1024)
 
 
-def make_root_ts(
-    sequence_length: float,
-    positions: np.ndarray,  # (num_sites,) int32
-    sequence_intervals: np.ndarray,  # (n_intervals, 2) int32
-    allele_mapper: vcz.AlleleMapper,
-    max_time: float = 0.0,
-    individuals: list[dict] | None = None,
-    populations: list[dict] | None = None,
-) -> tskit.TreeSequence:
-    return make_root_tables(
-        sequence_length,
-        positions,
-        sequence_intervals,
-        allele_mapper,
-        max_time,
-        individuals,
-        populations,
-    ).tree_sequence()
-
-
 def make_root_tables(
     sequence_length: float,
     positions: np.ndarray,  # (num_sites,) int32
@@ -198,7 +178,7 @@ def make_root_tables(
     populations: list[dict] | None = None,
 ) -> tskit.TableCollection:
     """
-    Build the root tree sequence that starts the match loop.
+    Build the root tables that starts the match loop.
 
     Creates two nodes — an ultimate root and a virtual root — connected by
     an edge spanning ``[positions[0], sequence_length)``.  This gives
@@ -238,14 +218,14 @@ def make_root_tables(
     # Node 1: virtual root
     tables.nodes.add_row(time=virtual_root_time, flags=0, metadata={})
 
-    tables.edges.metadata_schema = edge_bounds.SCHEMA
+    tables.edges.metadata_schema = arg_builder.EDGE_METADATA_SCHEMA
     if len(positions) > 0:
         tables.edges.add_row(
             left=float(positions[0]),
             right=float(sequence_length),
             parent=0,
             child=1,
-            metadata=edge_bounds.metadata(
+            metadata=arg_builder.edge_metadata(
                 positions[0], positions[0], sequence_length, sequence_length
             ),
         )
@@ -275,24 +255,14 @@ def _add_individuals_and_populations(
             tables.individuals.add_row(metadata=ind_md)
 
 
-def prepare_reference_ts(
+def prepare_reference_tables(
     reference_ts: tskit.TreeSequence,
     individuals: list[dict] | None = None,
     populations: list[dict] | None = None,
-) -> tskit.TreeSequence:
-    """
-    Return *reference_ts* with the given individuals and populations
-    appended, ready to start the match loop. Match jobs must refer to the
-    new rows by ids offset by the existing number of rows.
-    """
-    return prepare_reference_tables(
-        reference_ts, individuals, populations
-    ).tree_sequence()
-
-
-def prepare_reference_tables(reference_ts, individuals=None, populations=None):
+) -> tskit.TableCollection:
+    """Take one mutable copy of the reference and append the match jobs' metadata."""
+    check_ultimate_root(reference_ts.tables)
     tables = reference_ts.dump_tables()
-    edge_bounds.initialise(tables.edges)
     _add_individuals_and_populations(tables, individuals, populations)
     return tables
 
@@ -311,9 +281,9 @@ def copy_node1_for_node0(left, right, parent):
     return left[is_run_end], right[is_run_start], parent[is_run_start]
 
 
-def check_ultimate_root(ts: tskit.TreeSequence):
+def check_ultimate_root(tables):
     """
-    Raise a ValueError unless node 0 of *ts* is tsinfer's ultimate root:
+    Raise a ValueError unless node 0 of the panel is tsinfer's ultimate root:
     its only child is node 1, and neither has mutations.
 
     tsinfer never copies the ultimate root, but tsls can copy any node in
@@ -322,9 +292,10 @@ def check_ultimate_root(ts: tskit.TreeSequence):
     are in the tree at every site, so copying node 1 wherever tsls copies
     node 0 gives a path with the same likelihood (see copy_node1_for_node0).
     """
-    node0_children = ts.edges_child[ts.edges_parent == 0]
-    is_child = ts.edges_child == 0
-    on_roots = ts.mutations_node <= 1
+    child = tables.edges.child
+    node0_children = child[tables.edges.parent == 0]
+    is_child = child == 0
+    on_roots = tables.mutations.node <= 1
     if np.any(node0_children != 1) or np.any(is_child) or np.any(on_roots):
         raise ValueError(
             "Matching requires node 0 to be the ultimate root, with node 1 as "
@@ -362,7 +333,6 @@ class Matcher:
             _rss_mib(),
         )
         t0 = time_.monotonic()
-        check_ultimate_root(ts)
         # Sites in ts correspond one-to-one with the allele mapper's sites,
         # so allele codes are the same in tsinfer and tsls.
         self._index = tsls.Index(ts, alleles=allele_mapper.forward_map())
@@ -473,29 +443,3 @@ class Matcher:
             self._index, num_threads=max(0, num_threads)
         ) as manager:
             yield from manager.run(match_one, jobs)
-
-
-def extend_ts(
-    ts: tskit.TreeSequence,
-    *,
-    paired_results: list[tuple[config.MatchJob, MatchResult]],
-    allele_mapper: vcz.AlleleMapper,
-    provenance_record: str | None = None,
-) -> tskit.TreeSequence:
-    """
-    Extend ts with the match results for one group.
-
-    Adds nodes, edges, and mutations directly via the tskit Tables API — no
-    TSB roundtrip.  When ``job.individual_id`` is set, the node is assigned
-    to the pre-existing individual row; when ``job.population_id`` is set,
-    the node is assigned to the pre-existing population row.
-
-    Mutation derived states are stored as real allele strings via
-    *allele_mapper*.
-
-    Returns the updated tree sequence, which becomes the reference panel for
-    the next group.
-    """
-    builder = arg_builder.ArgBuilder(ts.dump_tables())
-    builder.add_group(paired_results, allele_mapper, provenance_record)
-    return builder.tree_sequence()

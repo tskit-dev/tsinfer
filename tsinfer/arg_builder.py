@@ -6,10 +6,80 @@ import collections
 import numpy as np
 import tskit
 
-from . import edge_bounds
-
 PC_ANCESTOR_INCREMENT = 1.0 / (1 << 32)
 NODE_IS_PC_ANCESTOR = 1 << 16
+
+EDGE_BOUND_FIELDS = ("left_min", "left_max", "right_min", "right_max")
+EDGE_METADATA_SCHEMA = tskit.MetadataSchema(
+    {
+        "codec": "struct",
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            name: {"type": "integer", "binaryFormat": "i", "index": j}
+            for j, name in enumerate(EDGE_BOUND_FIELDS)
+        },
+        "required": list(EDGE_BOUND_FIELDS),
+    }
+)
+
+
+def _int32_coordinates(values):
+    """Convert exact genomic coordinates to the schema's signed int32."""
+    values = np.asarray(values)
+    if not np.all(
+        (values >= 0) & (values <= np.iinfo(np.int32).max) & (values == np.floor(values))
+    ):
+        raise ValueError(
+            "Edge breakpoint coordinates must be nonnegative int32 integers"
+        )
+    return values.astype("<i4")
+
+
+def edge_metadata(left_min, left_max, right_min, right_max):
+    return dict(
+        zip(
+            EDGE_BOUND_FIELDS,
+            map(int, _int32_coordinates([left_min, left_max, right_min, right_max])),
+        )
+    )
+
+
+def _metadata_offsets(num_edges):
+    return np.arange(num_edges + 1, dtype=np.uint64) * 16
+
+
+def initialise_edge_metadata(edges):
+    """Assign fixed endpoints to imported edges without breakpoint evidence."""
+    if edges.metadata_schema == EDGE_METADATA_SCHEMA:
+        return
+    if len(edges.metadata):
+        raise ValueError(
+            "Reference edges contain metadata with an incompatible breakpoint schema"
+        )
+    left = edges.left
+    right = edges.right
+    left_bound = _int32_coordinates(left)
+    right_bound = _int32_coordinates(right)
+    bounds = np.column_stack((left_bound, left_bound, right_bound, right_bound))
+    edges.set_columns(
+        left=left,
+        right=right,
+        child=edges.child,
+        parent=edges.parent,
+        metadata=bounds.ravel().view(np.int8),
+        metadata_offset=_metadata_offsets(len(edges)),
+    )
+    edges.metadata_schema = EDGE_METADATA_SCHEMA
+
+
+def clipped_edge_metadata(edge, left, right):
+    bounds = edge.metadata.copy()
+    if left != edge.left:
+        bounds["left_min"] = bounds["left_max"] = int(_int32_coordinates(left))
+    if right != edge.right:
+        bounds["right_min"] = bounds["right_max"] = int(_int32_coordinates(right))
+    return bounds
 
 
 def is_pc_ancestor(flags):
@@ -26,7 +96,7 @@ class ArgBuilder:
 
     def __init__(self, tables, *, already_sorted=False):
         self.tables = tables
-        edge_bounds.initialise(tables.edges)
+        initialise_edge_metadata(tables.edges)
         if not already_sorted:
             # External panels may need canonical row order and mutation parents.
             tables.sort()
@@ -65,7 +135,7 @@ class ArgBuilder:
             raise ValueError("Copying parent must belong to the previous panel")
         left = np.array([s.left for s in path])
         right = np.array([s.right for s in path])
-        bounds = edge_bounds.coordinates(
+        bounds = _int32_coordinates(
             [(s.left_min, s.left_max, s.right, s.right) for s in path]
         )
         shared = np.flatnonzero(right[:-1] == left[1:])
@@ -76,7 +146,7 @@ class ArgBuilder:
             parent=parents,
             child=np.full(len(path), child, dtype=np.int32),
             metadata=bounds.view(np.int8).ravel(),
-            metadata_offset=edge_bounds.offsets(len(path)),
+            metadata_offset=_metadata_offsets(len(path)),
         )
 
     def _merge_edges(self, start):
@@ -89,16 +159,23 @@ class ArgBuilder:
         def block_key(p):
             return times[p], p
 
-        # Each new child's IDs follow all old children of the same parent.
+        # Appended rows already have increasing (child, left) for each donor.
         delta = np.argsort(parent[start:], kind="stable") + start
         groups = np.split(delta, np.flatnonzero(np.diff(parent[delta])) + 1)
         groups.sort(key=lambda rows: block_key(parent[rows[0]]))
-        order = np.empty(len(edges), dtype=np.int32)
-        src = dest = 0
-        for rows in groups:
-            end = bisect.bisect_right(
-                parent, block_key(parent[rows[0]]), lo=src, hi=start, key=block_key
+        # New rows for a donor go after its old rows. The first insertion
+        # determines how much of the edge table can stay in place.
+        ends = [
+            bisect.bisect_right(
+                parent, block_key(parent[rows[0]]), hi=start, key=block_key
             )
+            for rows in groups
+        ]
+        prefix = ends[0]
+        order = np.empty(len(edges) - prefix, dtype=np.int32)
+        src = prefix
+        dest = 0
+        for end, rows in zip(ends, groups):
             count = end - src
             order[dest : dest + count] = np.arange(src, end, dtype=np.int32)
             dest += count
@@ -106,19 +183,25 @@ class ArgBuilder:
             dest += len(rows)
             src = end
         order[dest:] = np.arange(src, start, dtype=np.int32)
-        del groups, delta
-        # Gather columns individually. Each mutable tskit column accessor
-        # copies its column; avoid constructing an intermediate EdgeTable.
-        edges.set_columns(
+        destinations = np.arange(prefix, len(edges), dtype=np.int32)
+        if np.array_equal(order, destinations):
+            return
+
+        # Mutable tskit columns are copies. Gather each column separately so
+        # the reordered suffix is the only set of edge columns we retain.
+        columns = dict(
             left=edges.left[order],
             right=edges.right[order],
             parent=parent[order],
             child=edges.child[order],
             metadata=edges.metadata.reshape(-1, 16)[order].ravel(),
-            metadata_offset=edge_bounds.offsets(len(edges)),
+            metadata_offset=_metadata_offsets(len(order)),
         )
-        inverse = np.empty_like(order)
-        inverse[order] = np.arange(len(order), dtype=np.int32)
+        edges.truncate(prefix)
+        edges.append_columns(**columns)
+        del columns
+        inverse = np.arange(len(edges), dtype=np.int32)
+        inverse[order] = destinations
         np.take(inverse, self._by_child, out=self._by_child, mode="clip")
 
     def _mutations(self, data, mapper, positions):
@@ -197,7 +280,13 @@ class ArgBuilder:
         self._dirty_sites = dirty
 
     def add_group(
-        self, paired_results, allele_mapper, provenance_record=None, *, positions=None
+        self,
+        paired_results,
+        allele_mapper,
+        provenance_record=None,
+        *,
+        positions=None,
+        path_compression=False,
     ):
         """Append one completed group; no tree sequence is created here."""
         tables = self.tables
@@ -241,12 +330,16 @@ class ArgBuilder:
             self._end = self._end[:n]
             self._by_child = self._by_child[:e]
             raise
-        self._merge_edges(e)
+        # Compression can change historical parents and restore edge order itself.
+        # Otherwise merge only the newly appended rows into the existing order.
+        compressed = path_compression and self.compress_paths()
+        if not compressed:
+            self._merge_edges(e)
         if provenance_record is not None:
             tables.provenances.add_row(record=provenance_record)
 
     def compress_paths(self):
-        """Replace identical copying paths with a shared ancestor in these tables."""
+        """Compress identical copying paths in place. Return whether edges changed."""
         tables = self.tables
         edges = tables.edges
         left, right, parent, child = edges.left, edges.right, edges.parent, edges.child
@@ -254,9 +347,11 @@ class ArgBuilder:
         # Keep only representative node IDs per hash. Compare column slices
         # before grouping, including in the event of a hash collision.
         candidates = collections.defaultdict(list)
-        siblings = collections.defaultdict(list)
-        for u in dict.fromkeys(child):
+        siblings = {}
+        for u in range(len(self._end)):
             path = self._path(u)
+            if len(path) == 0:
+                continue
             key = hash(
                 (left[path].tobytes(), right[path].tobytes(), parent[path].tobytes())
             )
@@ -267,43 +362,50 @@ class ArgBuilder:
                     and np.array_equal(right[path], right[ref])
                     and np.array_equal(parent[path], parent[ref])
                 ):
+                    if rep not in siblings:
+                        siblings[rep] = [rep]
                     siblings[rep].append(u)
                     break
             else:
                 candidates[key].append(u)
-                siblings[u] = [u]
-        new_edges = []
+        # Allocate node IDs in the same order as a traversal of sorted edges.
+        # Only shared paths need an ordering key, even with unsorted new rows.
+        shared_paths = []
         for rep, children in siblings.items():
-            if len(children) < 2:
-                continue
+            donors = parent[self._path(rep)]
+            youngest = np.min(times[donors])
+            if youngest - PC_ANCESTOR_INCREMENT > max(times[children]):
+                first_donor = np.min(donors[times[donors] == youngest])
+                shared_paths.append((youngest, first_donor, rep))
+        if not shared_paths:
+            return False
+
+        new_edges = []
+        for youngest, _, rep in sorted(shared_paths):
             path = self._path(rep)
-            pc_time = np.min(times[parent[path]]) - PC_ANCESTOR_INCREMENT
-            if pc_time <= max(times[children]):
-                continue
+            pc_time = youngest - PC_ANCESTOR_INCREMENT
             pc = tables.nodes.add_row(flags=NODE_IS_PC_ANCESTOR, time=pc_time)
             for row in path:
                 new_edges.append((left[row], right[row], parent[row], pc))
-            for u in children:
+            for u in siblings[rep]:
                 parent[self._path(u)] = pc
-        if new_edges:
-            edges.set_columns(
-                left=left,
-                right=right,
-                parent=parent,
-                child=child,
-                metadata=edges.metadata,
-                metadata_offset=edge_bounds.offsets(len(edges)),
+        edges.set_columns(
+            left=left,
+            right=right,
+            parent=parent,
+            child=child,
+            metadata=edges.metadata,
+            metadata_offset=_metadata_offsets(len(edges)),
+        )
+        for start, end, donor, pc in new_edges:
+            edges.add_row(
+                start,
+                end,
+                donor,
+                pc,
+                metadata=edge_metadata(start, start, end, end),
             )
-            for start, end, donor, pc in new_edges:
-                edges.add_row(
-                    start,
-                    end,
-                    donor,
-                    pc,
-                    metadata=edge_bounds.metadata(start, start, end, end),
-                )
-            del left, right, parent, child
-            tables.sort(
-                site_start=len(tables.sites), mutation_start=len(tables.mutations)
-            )
-            self._index_paths()
+        del left, right, parent, child
+        tables.sort(site_start=len(tables.sites), mutation_start=len(tables.mutations))
+        self._index_paths()
+        return True
