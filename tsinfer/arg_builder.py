@@ -171,14 +171,15 @@ class ArgBuilder:
         group_starts = np.flatnonzero(parent_changes) + 1
         groups = np.split(delta, group_starts)
         groups.sort(key=lambda rows: block_key(parent[rows[0]]))
-        # New rows for a donor go after its old rows. The first insertion
-        # determines how much of the edge table can stay in place.
+        # bisect_right finds each donor's block end by (parent time, ID) without
+        # building keys for every old edge when a group touches only a few donors.
         ends = [
             bisect.bisect_right(
                 parent, block_key(parent[rows[0]]), hi=start, key=block_key
             )
             for rows in groups
         ]
+        # Everything before the first insertion stays in place.
         prefix = ends[0]
         order = np.empty(len(edges) - prefix, dtype=np.int32)
         src = prefix
