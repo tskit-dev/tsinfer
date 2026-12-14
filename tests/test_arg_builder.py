@@ -246,18 +246,42 @@ class TestCompressPaths:
 
 class TestEdgeBounds:
     def test_struct_layout(self):
-        values = arg_builder.edge_metadata(10, 11, 200, 250)
+        values = arg_builder.edge_metadata(10, 11)
         assert (
             arg_builder.EDGE_METADATA_SCHEMA.encode_row(values)
-            == np.array([10, 11, 200, 250], dtype="<i4").tobytes()
+            == np.array([10, 11], dtype="<i4").tobytes()
         )
 
-    @pytest.mark.parametrize(("left", "right"), [(0.5, 10), (0, 2**31)])
+    @pytest.mark.parametrize(("left", "right"), [(0.5, 10), (2**31, 2**31 + 1)])
     def test_unrepresentable_imported_coordinates(self, left, right):
         edges = tskit.EdgeTable()
         edges.add_row(left, right, 1, 0)
         with pytest.raises(ValueError, match="int32"):
             arg_builder.initialise_edge_metadata(edges)
+
+    def test_large_sequence_end(self):
+        edges = tskit.EdgeTable()
+        edges.add_row(0, 2**31, 1, 0)
+        arg_builder.initialise_edge_metadata(edges)
+        assert edges[0].metadata == {"left_min": 0, "left_max": 0}
+        assert edges[0].right == 2**31
+
+    def test_resume_previous_checkpoint(self, panel, tmp_path):
+        expected = panel.edges.copy()
+        panel.edges.clear()
+        panel.edges.metadata_schema = arg_builder.PREVIOUS_EDGE_METADATA_SCHEMA
+        for edge in expected:
+            bounds = dict(
+                edge.metadata, right_min=int(edge.right), right_max=int(edge.right)
+            )
+            panel.edges.add_row(
+                edge.left, edge.right, edge.parent, edge.child, metadata=bounds
+            )
+        checkpoint = tmp_path / "group.trees"
+        panel.dump(checkpoint)
+        tables = tskit.TableCollection.load(checkpoint)
+        builder = arg_builder.ArgBuilder(tables, already_sorted=True)
+        builder.tree_sequence().tables.edges.assert_equals(expected)
 
     def test_foreign_metadata(self):
         edges = tskit.EdgeTable()
@@ -276,11 +300,9 @@ class TestEdgeBounds:
         for age in [0, 0, 1, 1]:
             t.nodes.add_row(time=age, flags=int(age == 0))
         for child, lo, hi in [(0, 40, 60), (1, 45, 65)]:
+            t.edges.add_row(0, 50, 2, child, metadata=arg_builder.edge_metadata(0, 0))
             t.edges.add_row(
-                0, 50, 2, child, metadata=arg_builder.edge_metadata(0, 0, lo, hi)
-            )
-            t.edges.add_row(
-                50, 100, 3, child, metadata=arg_builder.edge_metadata(lo, hi, 100, 100)
+                50, 100, 3, child, metadata=arg_builder.edge_metadata(lo, hi)
             )
         t.sort()
         return t
@@ -294,18 +316,18 @@ class TestEdgeBounds:
             else:
                 lo, hi = [(40, 60), (45, 65)][e.child]
             if e.right == 50:
-                assert e.metadata == arg_builder.edge_metadata(0, 0, lo, hi)
+                assert e.metadata == arg_builder.edge_metadata(0, 0)
             else:
-                assert e.metadata == arg_builder.edge_metadata(lo, hi, 100, 100)
+                assert e.metadata == arg_builder.edge_metadata(lo, hi)
 
     def test_clipping(self, panel):
         clipped = pipeline._erase_flanks(panel.tree_sequence())
         for e in clipped.edges():
             lo, hi = [(40, 60), (45, 65)][e.child]
             if e.right == 50:
-                assert e.metadata == arg_builder.edge_metadata(10, 10, lo, hi)
+                assert e.metadata == arg_builder.edge_metadata(10, 10)
             else:
-                assert e.metadata == arg_builder.edge_metadata(lo, hi, 90, 90)
+                assert e.metadata == arg_builder.edge_metadata(lo, hi)
 
 
 class TestAddGroup:
@@ -331,7 +353,13 @@ class TestAddGroup:
         right_pos = self.seq_len
         return matching.MatchResult(
             path=[
-                matching.PathSegment(left=left_pos, right=right_pos, parent=parent_id)
+                matching.PathSegment(
+                    left=left_pos,
+                    right=right_pos,
+                    parent=parent_id,
+                    left_min=left_pos,
+                    left_max=left_pos,
+                )
             ],
             mutations=[],
         )
@@ -341,9 +369,7 @@ class TestAddGroup:
         # Stacked mutations on the same donor. The new leaf's back mutation
         # must inherit the most recent one, even after earlier sites get rows.
         donor = tables.nodes.add_row(time=0.75, metadata={})
-        tables.edges.add_row(
-            0, 100, 1, donor, metadata=arg_builder.edge_metadata(0, 0, 100, 100)
-        )
+        tables.edges.add_row(0, 100, 1, donor, metadata=arg_builder.edge_metadata(0, 0))
         tables.mutations.add_row(site=2, node=donor, derived_state="T")
         tables.mutations.add_row(site=2, node=donor, derived_state="A")
         tables.sort()
@@ -356,7 +382,7 @@ class TestAddGroup:
         ]
         first = matching.MatchResult(path, [matching.Mutation(30, 1)])
         second = matching.MatchResult(
-            [matching.PathSegment(10, 100, donor)],
+            [matching.PathSegment(10, 100, donor, 10, 10)],
             [matching.Mutation(10, 1), matching.Mutation(30, 1)],
         )
         for i, result in enumerate([first, second]):
@@ -373,15 +399,12 @@ class TestAddGroup:
                 },
             )
             for seg in result.path:
-                rmin, rmax = (10, 30) if seg.right == 20 else (seg.right, seg.right)
                 tables.edges.add_row(
                     seg.left,
                     seg.right,
                     seg.parent,
                     child,
-                    metadata=arg_builder.edge_metadata(
-                        seg.left_min, seg.left_max, rmin, rmax
-                    ),
+                    metadata=arg_builder.edge_metadata(seg.left_min, seg.left_max),
                 )
             for mut in result.mutations:
                 tables.mutations.add_row(
@@ -407,6 +430,42 @@ class TestAddGroup:
         builder.add_group([], self.allele_mapper)
         resumed.tables.assert_equals(builder.tables)
 
+    def test_parent_breaks_sort_tie_in_next_group(self):
+        builder = arg_builder.ArgBuilder(self._root_tables())
+        ancestor = self._simple_match_result(1)
+        ancestor.mutations = [matching.Mutation(20, 1)]
+        group = [(helpers.make_match_job(j), ancestor) for j in range(2)]
+        builder.add_group(group, self.allele_mapper)
+
+        child = self._simple_match_result(3)
+        child.mutations = [matching.Mutation(20, 0)]
+        builder.add_group([(helpers.make_match_job(time=0), child)], self.allele_mapper)
+        np.testing.assert_array_equal(builder.tables.mutations.parent, [-1, -1, 1])
+
+        # The two ancestors have the same age. The one with a mutated child
+        # comes first the next time tskit sorts mutations.
+        expected = builder.tables.copy()
+        expected.sort()
+        builder.add_group([], self.allele_mapper)
+        builder.tables.mutations.assert_equals(expected.mutations)
+        np.testing.assert_array_equal(builder.tables.mutations.node, [3, 2, 4])
+
+    def test_new_singleton_skips_parent_computation(self, monkeypatch):
+        builder = arg_builder.ArgBuilder(self._root_tables())
+        result = self._simple_match_result(1)
+        result.mutations = [matching.Mutation(30, 1), matching.Mutation(10, 1)]
+
+        def unexpected_parent_check():
+            pytest.fail("Each site has only one mutation")
+
+        monkeypatch.setattr(
+            builder.tables, "compute_mutation_parents", unexpected_parent_check
+        )
+        builder.add_group([(helpers.make_match_job(), result)], self.allele_mapper)
+        mutations = builder.tree_sequence().tables.mutations
+        np.testing.assert_array_equal(mutations.site, [0, 2])
+        np.testing.assert_array_equal(mutations.parent, [tskit.NULL, tskit.NULL])
+
     def test_compress_before_ordering_edges(self, monkeypatch):
         # Node 3 is younger than node 2. Its shared path comes first in edge
         # order even though the incoming children of node 2 have lower IDs.
@@ -418,7 +477,7 @@ class TestAddGroup:
                 100,
                 1,
                 donor,
-                metadata=arg_builder.edge_metadata(left, left, 100, 100),
+                metadata=arg_builder.edge_metadata(left, left),
             )
         expected = arg_builder.ArgBuilder(tables.copy())
         builder = arg_builder.ArgBuilder(tables)
@@ -518,7 +577,11 @@ class TestAddGroup:
     def test_derived_mutation(self):
         builder = arg_builder.ArgBuilder(self._root_tables())
         result_with_mut = matching.MatchResult(
-            path=[matching.PathSegment(left=10.0, right=100.0, parent=1)],
+            path=[
+                matching.PathSegment(
+                    left=10.0, right=100.0, parent=1, left_min=10.0, left_max=10.0
+                )
+            ],
             mutations=[matching.Mutation(position=20.0, derived_state=1)],
         )
         job = helpers.make_match_job(time=0.5)

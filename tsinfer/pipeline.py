@@ -795,7 +795,10 @@ def post_process(
     if erase_flanks:
         ts = _erase_flanks(ts)
 
-    if ts.tables.edges.metadata_schema == arg_builder.EDGE_METADATA_SCHEMA:
+    if ts.tables.edges.metadata_schema in (
+        arg_builder.EDGE_METADATA_SCHEMA,
+        arg_builder.PREVIOUS_EDGE_METADATA_SCHEMA,
+    ):
         tables = ts.dump_tables()
         tables.edges.drop_metadata()
         tables.simplify()
@@ -826,9 +829,7 @@ def _erase_flanks(ts: tskit.TreeSequence) -> tskit.TreeSequence:
                     right=clip_right,
                     parent=edge.parent,
                     child=edge.child,
-                    metadata=arg_builder.clipped_edge_metadata(
-                        edge, clip_left, clip_right
-                    )
+                    metadata=arg_builder.clipped_edge_metadata(edge, clip_left)
                     if with_bounds
                     else edge.metadata,
                 )
@@ -873,7 +874,7 @@ def _split_ultimate(ts: tskit.TreeSequence) -> tskit.TreeSequence:
         for child in tree.children(virtual_root.id):
             edge = ts.edge(tree.edge(child))
             md = (
-                arg_builder.clipped_edge_metadata(edge, left, right)
+                arg_builder.clipped_edge_metadata(edge, left)
                 if tables.edges.metadata_schema == arg_builder.EDGE_METADATA_SCHEMA
                 else edge.metadata
             )

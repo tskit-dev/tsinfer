@@ -189,10 +189,12 @@ class TestMakeRootTables:
     def test_fractional_edge_endpoint(self):
         positions = np.array([1, 2, 3], dtype=np.int32)
         intervals = np.array([[1, 4]], dtype=np.int32)
-        with pytest.raises(ValueError, match="int32"):
-            matching.make_root_tables(
-                999.5, positions, intervals, allele_mapper=self._mapper(3)
-            )
+        tables = matching.make_root_tables(
+            999.5, positions, intervals, allele_mapper=self._mapper(3)
+        )
+        edge = tables.tree_sequence().edge(0)
+        assert edge.right == 999.5
+        assert edge.metadata == {"left_min": 1, "left_max": 1}
 
     def test_node_metadata_schema_set(self):
         positions = np.array([10, 20, 30], dtype=np.int32)
@@ -940,7 +942,11 @@ class TestMatcherMultiallelic:
                 for pos, a in zip(self.positions, hap)
                 if a > 0
             ]
-            path = [matching.PathSegment(left=10.0, right=self.seq_len, parent=1)]
+            path = [
+                matching.PathSegment(
+                    left=10.0, right=self.seq_len, parent=1, left_min=10.0, left_max=10.0
+                )
+            ]
             result = matching.MatchResult(path=path, mutations=mutations)
             job = helpers.make_match_job(haplotype_index=j, time=0.5, individual_id=None)
             paired_results.append((job, result))
@@ -982,7 +988,11 @@ class TestMatcherMultiallelic:
     def test_back_mutation_to_ancestral(self):
         builder = self._make_builder([[1, 1, 1]])
         result = matching.MatchResult(
-            path=[matching.PathSegment(left=10.0, right=self.seq_len, parent=2)],
+            path=[
+                matching.PathSegment(
+                    left=10.0, right=self.seq_len, parent=2, left_min=10.0, left_max=10.0
+                )
+            ],
             mutations=[matching.Mutation(position=20.0, derived_state=0)],
         )
         job = helpers.make_match_job(time=0.25, individual_id=None)
