@@ -101,15 +101,15 @@ Controls the HMM matching step.
 | `keep_intermediates` | bool | `false` | Keep per-group checkpoint files |
 
 Each `.trees` checkpoint and match output stores the called coordinates in
-the edge table. Each edge's struct metadata contains four signed 32-bit
-coordinates: `left_min`, `left_max`, `right_min`, and `right_max`. The bounds
-are inclusive inference-site positions for ambiguous breakpoints. A fixed
-endpoint has both bounds equal to its called position. Matching requires edge
-coordinates, including the sequence end, to be representable as signed 32-bit
-integers. Imported edges with empty metadata receive fixed bounds. Reference
-edges with existing metadata must use the breakpoint schema.
+the edge table. Each edge's struct metadata contains two signed 32-bit
+coordinates, `left_min` and `left_max`. They give the inclusive range of
+inference-site positions for the left breakpoint. A fixed left breakpoint
+has both bounds equal to the called position. At a breakpoint shared by
+adjacent edges, the edge starting there carries the bounds. Imported edges
+with empty metadata receive fixed left bounds. Reference edges with existing
+metadata must use a compatible breakpoint schema.
 
-Path compression assigns fixed endpoints to new shared edges. Post-processing
+Path compression assigns fixed left bounds to new shared edges. Post-processing
 preserves the bounds while clipping and splitting edges, then drops edge
 metadata when simplifying the topology.
 

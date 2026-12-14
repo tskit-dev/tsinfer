@@ -356,7 +356,7 @@ class TestUltimateRootCheck:
             SEQUENCE_LENGTH,
             0,
             child,
-            metadata=arg_builder.edge_metadata(10, 10, SEQUENCE_LENGTH, SEQUENCE_LENGTH),
+            metadata=arg_builder.edge_metadata(10, 10),
         )
         tables.sort()
         with pytest.raises(ValueError, match="node 0 to be the ultimate root"):
@@ -370,7 +370,7 @@ class TestUltimateRootCheck:
             SEQUENCE_LENGTH,
             parent,
             0,
-            metadata=arg_builder.edge_metadata(10, 10, SEQUENCE_LENGTH, SEQUENCE_LENGTH),
+            metadata=arg_builder.edge_metadata(10, 10),
         )
         tables.sort()
         with pytest.raises(ValueError, match="node 0 to be the ultimate root"):
@@ -421,19 +421,19 @@ class TestMatcher:
 
     def test_root_ts(self, root_ts, allele_mapper):
         results = self.results(root_ts, allele_mapper, [[1, 2, 0, 3], [0, 0, 0, 0]])
-        assert results[0].path == [matching.PathSegment(0, SEQUENCE_LENGTH, 1)]
+        assert results[0].path == [matching.PathSegment(0, SEQUENCE_LENGTH, 1, 0, 0)]
         assert results[0].mutations == [
             matching.Mutation(10, 1),
             matching.Mutation(20, 2),
             matching.Mutation(40, 3),
         ]
-        assert results[1].path == [matching.PathSegment(0, SEQUENCE_LENGTH, 1)]
+        assert results[1].path == [matching.PathSegment(0, SEQUENCE_LENGTH, 1, 0, 0)]
         assert results[1].mutations == []
 
     def test_copy_ancestor(self, panel_ts, allele_mapper):
         results = self.results(panel_ts, allele_mapper, YOUNG_ANCESTORS)
-        assert results[0].path == [matching.PathSegment(0, SEQUENCE_LENGTH, 4)]
-        assert results[1].path == [matching.PathSegment(0, SEQUENCE_LENGTH, 5)]
+        assert results[0].path == [matching.PathSegment(0, SEQUENCE_LENGTH, 4, 0, 0)]
+        assert results[1].path == [matching.PathSegment(0, SEQUENCE_LENGTH, 5, 0, 0)]
         for result in results:
             assert result.mutations == []
 
@@ -453,16 +453,14 @@ class TestMatcher:
             (e for e in updated.edges() if e.child == panel_ts.num_nodes),
             key=lambda e: e.left,
         )
-        assert edges[0].metadata == arg_builder.edge_metadata(0, 0, 20, 40)
-        assert edges[1].metadata == arg_builder.edge_metadata(
-            20, 40, SEQUENCE_LENGTH, SEQUENCE_LENGTH
-        )
+        assert edges[0].metadata == arg_builder.edge_metadata(0, 0)
+        assert edges[1].metadata == arg_builder.edge_metadata(20, 40)
 
     def test_recombination(self, panel_ts, allele_mapper):
         (result,) = self.results(panel_ts, allele_mapper, [[1, 1, 1, 3]])
         assert result.path == [
-            matching.PathSegment(40, SEQUENCE_LENGTH, 5),
-            matching.PathSegment(0, 40, 4),
+            matching.PathSegment(40, SEQUENCE_LENGTH, 5, 40, 40),
+            matching.PathSegment(0, 40, 4, 0, 0),
         ]
         assert result.mutations == []
 
@@ -480,15 +478,15 @@ class TestMatcher:
             [[1, 1, 1, 3]],
             params=_hmm_parameters(source_config),
         )
-        assert result.path == [matching.PathSegment(0, SEQUENCE_LENGTH, 4)]
+        assert result.path == [matching.PathSegment(0, SEQUENCE_LENGTH, 4, 0, 0)]
         assert result.mutations == [matching.Mutation(40, 3)]
 
     def test_partially_missing(self, panel_ts, allele_mapper):
         results = self.results(panel_ts, allele_mapper, [[-1, 1, 1, -1], [-1, 2, -1, 3]])
         # The path covers the sites from the first to the last that aren't
         # missing, and ends at the end of the sequence after the last site.
-        assert results[0].path == [matching.PathSegment(20, 40, 4)]
-        assert results[1].path == [matching.PathSegment(20, SEQUENCE_LENGTH, 5)]
+        assert results[0].path == [matching.PathSegment(20, 40, 4, 20, 20)]
+        assert results[1].path == [matching.PathSegment(20, SEQUENCE_LENGTH, 5, 20, 20)]
 
     def test_all_missing(self, panel_ts, allele_mapper):
         # Every node is equally likely, so which is copied isn't specified.

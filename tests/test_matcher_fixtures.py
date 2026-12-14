@@ -89,7 +89,9 @@ def _add_node(builder, time, path_segments, mutations, allele_mapper):
         node_flags=0,
     )
     result = matching.MatchResult(
-        path=[matching.PathSegment(left, r, p) for left, r, p in path_segments],
+        path=[
+            matching.PathSegment(left, r, p, left, left) for left, r, p in path_segments
+        ],
         mutations=[matching.Mutation(pos, ds) for pos, ds in mutations],
     )
     builder.add_group([(job, result)], allele_mapper)

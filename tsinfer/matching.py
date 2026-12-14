@@ -46,16 +46,9 @@ class PathSegment:
     right: float  # absolute genomic position
     parent: int  # node id in the reference tree sequence
 
-    # Inclusive site positions for the called breakpoint. A path supplied
-    # without uncertainty has a fixed left endpoint.
-    left_min: float | None = None
-    left_max: float | None = None
-
-    def __post_init__(self):
-        if self.left_min is None:
-            self.left_min = self.left
-        if self.left_max is None:
-            self.left_max = self.left
+    # Inclusive site positions for the left breakpoint.
+    left_min: float
+    left_max: float
 
 
 @dataclasses.dataclass
@@ -225,9 +218,7 @@ def make_root_tables(
             right=float(sequence_length),
             parent=0,
             child=1,
-            metadata=arg_builder.edge_metadata(
-                positions[0], positions[0], sequence_length, sequence_length
-            ),
+            metadata=arg_builder.edge_metadata(positions[0], positions[0]),
         )
 
     tables.sort()

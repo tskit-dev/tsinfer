@@ -6,7 +6,8 @@ In development
 
 - Matching builds successive copying panels incrementally across groups.
 
-- Match outputs and checkpoints store breakpoint intervals in edge metadata.
+- Match outputs and checkpoints store the inclusive bounds of each left breakpoint
+  in edge metadata.
 
 - Matching uses the Li & Stephens HMM from the
   [tsls](https://github.com/tskit-dev/tsls) 0.1.0a2 package, which replaces
