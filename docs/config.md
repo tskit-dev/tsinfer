@@ -107,7 +107,7 @@ inference-site positions for the left breakpoint. A fixed left breakpoint
 has both bounds equal to the called position. At a breakpoint shared by
 adjacent edges, the edge starting there carries the bounds. Imported edges
 with empty metadata receive fixed left bounds. Reference edges with existing
-metadata must use a compatible breakpoint schema.
+metadata must use this two-field schema.
 
 Path compression assigns fixed left bounds to new shared edges. Post-processing
 preserves the bounds while clipping and splitting edges, then drops edge
