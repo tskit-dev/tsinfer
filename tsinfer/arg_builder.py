@@ -13,26 +13,17 @@ logger = logging.getLogger(__name__)
 PC_ANCESTOR_INCREMENT = 1.0 / (1 << 32)
 NODE_IS_PC_ANCESTOR = 1 << 16
 
-
-def _breakpoint_schema(fields):
-    return tskit.MetadataSchema(
-        {
-            "codec": "struct",
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                name: {"type": "integer", "binaryFormat": "i", "index": j}
-                for j, name in enumerate(fields)
-            },
-            "required": list(fields),
-        }
-    )
-
-
-EDGE_METADATA_SCHEMA = _breakpoint_schema(("left_min", "left_max"))
-# Earlier matching checkpoints stored the shared breakpoint on both edges.
-PREVIOUS_EDGE_METADATA_SCHEMA = _breakpoint_schema(
-    ("left_min", "left_max", "right_min", "right_max")
+EDGE_METADATA_SCHEMA = tskit.MetadataSchema(
+    {
+        "codec": "struct",
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "left_min": {"type": "integer", "binaryFormat": "i", "index": 0},
+            "left_max": {"type": "integer", "binaryFormat": "i", "index": 1},
+        },
+        "required": ["left_min", "left_max"],
+    }
 )
 EDGE_METADATA_BYTES = 2 * np.dtype("<i4").itemsize
 
@@ -62,18 +53,15 @@ def initialise_edge_metadata(edges):
     """Preserve existing left bounds or fix imported edges at their called left."""
     if edges.metadata_schema == EDGE_METADATA_SCHEMA:
         return
-    if edges.metadata_schema == PREVIOUS_EDGE_METADATA_SCHEMA:
-        old_bounds = edges.metadata.view("<i4").reshape(-1, 4)
-        bounds = old_bounds[:, :2]
-    elif len(edges.metadata) == 0:
-        left_bound = _int32_coordinates(edges.left)
-        bounds = np.column_stack((left_bound, left_bound))
-    else:
+    if len(edges.metadata) > 0:
         raise ValueError(
             "Reference edges contain metadata with an incompatible breakpoint schema"
         )
+    left = edges.left
+    left_bound = _int32_coordinates(left)
+    bounds = np.column_stack((left_bound, left_bound))
     edges.set_columns(
-        left=edges.left,
+        left=left,
         right=edges.right,
         child=edges.child,
         parent=edges.parent,

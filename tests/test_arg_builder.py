@@ -266,23 +266,6 @@ class TestEdgeBounds:
         assert edges[0].metadata == {"left_min": 0, "left_max": 0}
         assert edges[0].right == 2**31
 
-    def test_resume_previous_checkpoint(self, panel, tmp_path):
-        expected = panel.edges.copy()
-        panel.edges.clear()
-        panel.edges.metadata_schema = arg_builder.PREVIOUS_EDGE_METADATA_SCHEMA
-        for edge in expected:
-            bounds = dict(
-                edge.metadata, right_min=int(edge.right), right_max=int(edge.right)
-            )
-            panel.edges.add_row(
-                edge.left, edge.right, edge.parent, edge.child, metadata=bounds
-            )
-        checkpoint = tmp_path / "group.trees"
-        panel.dump(checkpoint)
-        tables = tskit.TableCollection.load(checkpoint)
-        builder = arg_builder.ArgBuilder(tables, already_sorted=True)
-        builder.tree_sequence().tables.edges.assert_equals(expected)
-
     def test_foreign_metadata(self):
         edges = tskit.EdgeTable()
         edges.add_row(0, 10, 1, 0, metadata=b"original")

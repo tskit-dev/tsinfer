@@ -795,10 +795,7 @@ def post_process(
     if erase_flanks:
         ts = _erase_flanks(ts)
 
-    if ts.tables.edges.metadata_schema in (
-        arg_builder.EDGE_METADATA_SCHEMA,
-        arg_builder.PREVIOUS_EDGE_METADATA_SCHEMA,
-    ):
+    if ts.tables.edges.metadata_schema == arg_builder.EDGE_METADATA_SCHEMA:
         tables = ts.dump_tables()
         tables.edges.drop_metadata()
         tables.simplify()
