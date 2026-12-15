@@ -4,6 +4,9 @@
 
 In development
 
+- Add experimental `tsinfer.breakpoints.resolve_breakpoints` to place copying
+  switches within overlapping intervals before post-processing.
+
 - Matching builds successive copying panels incrementally across groups.
 
 - Match outputs and checkpoints store the inclusive bounds of each left breakpoint

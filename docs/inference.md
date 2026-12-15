@@ -281,3 +281,41 @@ The final phase of a `tsinfer` inference consists of a number steps:
     2. Describe the structure of the output tree sequences; how the
        nodes are mapped, what the time values mean, etc.
 :::
+
+## Experimental breakpoint resolution
+
+Raw match edges record the first and last site positions at which a
+copying switch has equal likelihood with the rest of that path fixed.
+To experiment with shared placements, call the resolver on raw match
+output before splitting roots, clipping, simplifying or augmenting sites.
+
+```python
+from tsinfer import breakpoints
+
+raw = tsinfer.match(cfg)
+resolved = breakpoints.resolve_breakpoints(raw, strategy="shared")
+result = tsinfer.post_process(resolved, cfg)
+```
+
+This opt-in experiment targets one continuous match interval. It keeps
+a central marker of each segment fixed, so neighbouring switches cannot
+pass each other. It stops at a site where the two parents disagree or
+one lacks an incoming edge. These restrictions also protect ancestral
+haplotypes and missing observations. Only the original matching panel
+is considered when interpreting the recorded bounds. The procedure
+does not refit the HMM after moving other paths.
+
+The default strategy groups intervals with a common site and uses
+the median original call clipped to their intersection. It minimizes
+the number of distinct positions for the resulting switch intervals.
+Unrelated paths can share a coordinate. This is a compression criterion
+and gives no evidence that the switches represent a common historical
+event. Use `strategy="pair"` to require the same unordered parent pair
+or `strategy="middle"` for independent midpoints in marker order.
+
+A nonuniform genetic map can leave very few equal-likelihood alternatives.
+The experimental `extend=True` option ignores the original likelihood
+bounds and retains the parent availability and allele checks. This can
+change the path likelihood. If any edge moves, the output records fixed
+bounds at the chosen coordinates. Retain the original match for comparisons.
+The default inference pipeline does not run this step.
