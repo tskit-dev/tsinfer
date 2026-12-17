@@ -34,6 +34,7 @@ mutation times are unknown or younger mutations recur at the site.
 from __future__ import annotations
 
 import dataclasses
+import operator
 import pathlib
 from collections.abc import Iterable
 
@@ -107,13 +108,16 @@ def load_focal_ancestors(
     return FocalAncestors(node_ids, seed_sites, seed_allele_codes)
 
 
+def _active_rows(focal, h):
+    return np.flatnonzero(h[focal.seed_sites] == focal.seed_allele_codes)
+
+
 def select_active_ancestors(
     eligible_ancestors: FocalAncestors,
     h: np.ndarray,
 ) -> ActiveAncestors:
     """Select seeds (leftmost focal sites) carried by a given sample."""
-    calls = h[eligible_ancestors.seed_sites]
-    active = calls == eligible_ancestors.seed_allele_codes
+    active = _active_rows(eligible_ancestors, h)
     return ActiveAncestors(
         node_ids=eligible_ancestors.node_ids[active],
         seed_sites=eligible_ancestors.seed_sites[active],
@@ -150,6 +154,7 @@ class FocalReference:
     end: np.ndarray
     offsets: np.ndarray
     calls: np.ndarray
+    interval_ends: np.ndarray
 
     def haplotype(self, row: int) -> np.ndarray:
         """Return a read-only view of this ancestor's calls from site start[row]."""
@@ -177,29 +182,6 @@ def _first_unsupported_mutation(nodes, sites, node_row, start, end):
         if row != _UNSELECTED and not start[row] <= sites[j] < end[row]:
             return j
     return -1
-
-
-def _check_spans(ts, positions, focal, start, end):
-    # Matching gives each ancestor contiguous incoming edges. These may
-    # extend into a gap, but must not include sites from another interval.
-    intervals = np.asarray(ts.metadata["sequence_intervals"])
-    seeds = focal.seed_sites
-    seed_positions = positions[seeds]
-    index = np.searchsorted(intervals[:, 0], seed_positions, side="right") - 1
-    outside = (index < 0) | (seed_positions >= intervals[index, 1])
-    if np.any(outside):
-        node = focal.node_ids[np.flatnonzero(outside)[0]]
-        raise ValueError(f"Seed for node {node} is outside sequence intervals")
-    bounds = np.searchsorted(positions, intervals)
-    valid = (
-        (bounds[index, 0] <= start)
-        & (start <= seeds)
-        & (seeds < end)
-        & (end <= bounds[index, 1])
-    )
-    if not np.all(valid):
-        node = focal.node_ids[np.flatnonzero(~valid)[0]]
-        raise ValueError(f"Invalid incoming span for node {node}")
 
 
 @numba.njit
@@ -271,6 +253,14 @@ def build_focal_reference(
     reference alleles. Matching may have filled in missing calls. The caller
     supplies a new scratch path and removes it after all views expire or on failure.
     """
+    positions = ts.sites_position
+    interval_ends = np.empty(0, dtype=np.int32)
+    if ts.num_sites > 0:
+        intervals = np.asarray(ts.metadata["sequence_intervals"]).reshape(-1, 2)
+        interval_ends = np.searchsorted(positions, intervals[:, 1], side="left").astype(
+            np.int32
+        )
+    interval_ends.flags.writeable = False
     n = len(focal.node_ids)
     offsets = np.zeros(n + 1, dtype=np.int64)
     if n == 0:
@@ -280,7 +270,6 @@ def build_focal_reference(
         calls = np.empty(0, dtype=np.int8)
         calls.flags.writeable = False
     else:
-        positions = ts.sites_position
         mutation_sites = ts.mutations_site
         mutation_nodes = ts.mutations_node
         node_row = np.full(ts.num_nodes, _UNSELECTED, dtype=np.int64)
@@ -290,7 +279,11 @@ def build_focal_reference(
         )
         start = np.searchsorted(positions, left).astype(np.int32)
         end = np.searchsorted(positions, right).astype(np.int32)
-        _check_spans(ts, positions, focal, start, end)
+        seeds = focal.seed_sites
+        invalid = np.flatnonzero((seeds < start) | (seeds >= end))
+        if invalid.size > 0:
+            node = focal.node_ids[invalid[0]]
+            raise ValueError(f"Invalid incoming span for node {node}")
         j = _first_unsupported_mutation(
             mutation_nodes, mutation_sites, node_row, start, end
         )
@@ -330,4 +323,194 @@ def build_focal_reference(
     start.flags.writeable = False
     end.flags.writeable = False
     offsets.flags.writeable = False
-    return FocalReference(focal, start, end, offsets, calls)
+    return FocalReference(focal, start, end, offsets, calls, interval_ends)
+
+
+@dataclasses.dataclass(frozen=True)
+class FocalRegion:
+    """A retained half-open site interval and its endpoint parents."""
+
+    left: int
+    right: int
+    first_parent: int
+    last_parent: int
+
+
+@dataclasses.dataclass(frozen=True)
+class FocalPath:
+    """Ordered parent runs grouped by region, with gaps left unassigned."""
+
+    left: np.ndarray
+    right: np.ndarray
+    parent: np.ndarray
+    region_offsets: np.ndarray
+
+    @property
+    def num_regions(self) -> int:
+        return len(self.region_offsets) - 1
+
+    def region(self, i: int) -> FocalRegion:
+        if not 0 <= i < self.num_regions:
+            raise IndexError(i)
+        a = self.region_offsets[i]
+        b = self.region_offsets[i + 1] - 1
+        return FocalRegion(
+            int(self.left[a]),
+            int(self.right[b]),
+            int(self.parent[a]),
+            int(self.parent[b]),
+        )
+
+    def parent_at(self, site: int) -> int:
+        i = np.searchsorted(self.right, site, side="right")
+        if i == len(self.right) or self.left[i] > site:
+            return tskit.NULL
+        return int(self.parent[i])
+
+
+@numba.njit(nogil=True)
+def _extend_seeds(h, rows, seed_sites, start, end, offsets, calls, left, right):
+    # An active seed guarantees a call. Only internal missing sites are wildcards.
+    query_start = 0
+    query_end = len(h)
+    while h[query_start] < 0:
+        query_start += 1
+    while h[query_end - 1] < 0:
+        query_end -= 1
+    for i, row in enumerate(rows):
+        seed = seed_sites[row]
+        lower = max(start[row], query_start)
+        upper = min(end[row], query_end)
+        base = offsets[row] - start[row]
+        lo = seed
+        hi = seed + 1
+        while lo > lower:
+            site = lo - 1
+            if h[site] >= 0 and h[site] != calls[base + site]:
+                break
+            lo = site
+        while hi < upper:
+            if h[hi] >= 0 and h[hi] != calls[base + hi]:
+                break
+            hi += 1
+        left[i] = lo
+        right[i] = hi
+
+
+@numba.njit(nogil=True)
+def _cover_regions(
+    left,
+    right,
+    node_ids,
+    order,
+    interval_ends,
+    min_region_size,
+    out_left,
+    out_right,
+    out_parent,
+    region_offsets,
+):
+    scan = 0
+    written = 0
+    num_regions = 0
+    interval = 0
+    region_offsets[0] = 0
+    while scan < len(order):
+        first = left[order[scan]]
+        while interval_ends[interval] <= first:
+            interval += 1
+        stop = interval_ends[interval]
+        cursor = first
+        while True:
+            reach = cursor
+            best = -1
+            # Consume even contained candidates up to the interval boundary.
+            # None can extend beyond the furthest reach chosen here.
+            while scan < len(order):
+                i = order[scan]
+                if left[i] > cursor or left[i] >= stop:
+                    break
+                if right[i] > reach:
+                    reach = right[i]
+                    best = i
+                scan += 1
+            if best == -1:
+                break
+            out_left[written] = cursor
+            out_right[written] = reach
+            out_parent[written] = node_ids[best]
+            written += 1
+            cursor = reach
+        if cursor - first >= min_region_size:
+            num_regions += 1
+            region_offsets[num_regions] = written
+        else:
+            written = region_offsets[num_regions]
+    return num_regions
+
+
+def _readonly_prefix(array, length):
+    result = array[:length].copy()
+    result.flags.writeable = False
+    return result
+
+
+def find_focal_path(
+    ref: FocalReference, h: np.ndarray, *, min_region_size: int
+) -> FocalPath:
+    """Cover exact seed extensions on the full reference site axis.
+
+    Keep touching extensions together within each inference interval. Apply
+    the minimum in sites to each whole region, including internal missing calls.
+    """
+    min_region_size = operator.index(min_region_size)
+    if min_region_size < 0:
+        raise ValueError("min_region_size must be nonnegative")
+    rows = _active_rows(ref.focal, h)
+    n = len(rows)
+    if n == 0:
+        empty = np.empty(0, dtype=np.int32)
+        offsets = np.zeros(1, dtype=np.int64)
+        empty.flags.writeable = False
+        offsets.flags.writeable = False
+        return FocalPath(empty, empty, empty, offsets)
+
+    left = np.empty(n, dtype=np.int32)
+    right = np.empty_like(left)
+    _extend_seeds(
+        h,
+        rows,
+        ref.focal.seed_sites,
+        ref.start,
+        ref.end,
+        ref.offsets,
+        ref.calls,
+        left,
+        right,
+    )
+    # Strictly increasing reach breaks ties by earlier start, then lower node ID.
+    order = np.argsort(left, kind="stable")
+    node_ids = ref.focal.node_ids[rows]
+    out_left = np.empty_like(left)
+    out_right = np.empty_like(left)
+    out_parent = np.empty_like(left)
+    region_offsets = np.empty(n + 1, dtype=np.int64)
+    num_regions = _cover_regions(
+        left,
+        right,
+        node_ids,
+        order,
+        ref.interval_ends,
+        min_region_size,
+        out_left,
+        out_right,
+        out_parent,
+        region_offsets,
+    )
+    written = region_offsets[num_regions]
+    return FocalPath(
+        _readonly_prefix(out_left, written),
+        _readonly_prefix(out_right, written),
+        _readonly_prefix(out_parent, written),
+        _readonly_prefix(region_offsets, num_regions + 1),
+    )
